@@ -1,4 +1,4 @@
-name: Build Erp Plan (Windows & Linux)
+name: Build Madar (Windows & Linux)
 
 on:
   workflow_dispatch:
@@ -50,7 +50,7 @@ jobs:
         with:
           projectPath: .
           tagName: v__VERSION__
-          releaseName: "Erp Plan v__VERSION__"
+          releaseName: "Madar v__VERSION__"
           releaseBody: "Desktop installers for Windows and Linux."
           releaseDraft: true
           prerelease: false

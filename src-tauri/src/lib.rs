@@ -113,7 +113,7 @@ mod linux_print {
                 .path()
                 .download_dir()
                 .unwrap_or_else(|_| std::env::temp_dir());
-            let path = dir.join(format!("ErpPlan-{ts}.pdf"));
+            let path = dir.join(format!("Madar-{ts}.pdf"));
             std::fs::write(&path, &pdf_bytes).map_err(|e| format!("Write failed: {e}"))?;
             return Ok(format!("Saved PDF to {}", path.display()));
         }
@@ -370,7 +370,7 @@ mod linux_print {
         '</div>' +
         '<div>' +
           '<div style="font-size:15px;font-weight:700;color:#f8fafc;line-height:1.2;">Print Preview</div>' +
-          '<div style="font-size:12px;color:#64748b;margin-top:2px;">Erp Plan Desktop</div>' +
+          '<div style="font-size:12px;color:#64748b;margin-top:2px;">Madar Desktop</div>' +
         '</div>' +
       '</div>';
 
@@ -601,7 +601,7 @@ pub fn run() {
             let app_handle_dl = app.handle().clone();
 
             let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(start_url))
-                .title("Erp Plan")
+                .title("Madar")
                 .inner_size(1280.0, 820.0)
                 .min_inner_size(375.0, 600.0)
                 .center();
@@ -711,5 +711,5 @@ pub fn run() {
             Ok(())
         })
         .run(tauri::generate_context!())
-        .expect("error while running Erp Plan application");
+        .expect("error while running Madar application");
 }
