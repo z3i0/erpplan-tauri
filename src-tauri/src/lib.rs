@@ -1,0 +1,715 @@
+use tauri::{webview::DownloadEvent, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri_plugin_opener::OpenerExt;
+use url::Url;
+
+const APP_URL: &str = "https://erpplan.xyz/home";
+const ALLOWED_HOST: &str = "erpplan.xyz";
+
+fn is_internal_url(url: &Url) -> bool {
+    match url.scheme() {
+        "http" | "https" => url
+            .host_str()
+            .map(|host| host == ALLOWED_HOST || host.ends_with(&format!(".{ALLOWED_HOST}")))
+            .unwrap_or(false),
+        "tauri" | "about" | "blob" | "data" => true,
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_print {
+    use std::process::Command;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tauri::Manager;
+
+    const HTML2CANVAS_JS: &str = include_str!("../vendor/html2canvas.min.js");
+    const JSPDF_JS: &str = include_str!("../vendor/jspdf.umd.min.js");
+
+    pub fn list_cups_printers() -> (Vec<String>, Option<String>) {
+        let mut printers = Vec::new();
+        if let Ok(out) = Command::new("lpstat").arg("-e").output() {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    let name = line.trim();
+                    if !name.is_empty() && !printers.iter().any(|p| p == name) {
+                        printers.push(name.to_string());
+                    }
+                }
+            }
+        }
+        if let Ok(out) = Command::new("lpstat").arg("-a").output() {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    if let Some(name) = line.split_whitespace().next() {
+                        if !name.is_empty() && !printers.iter().any(|p| p == name) {
+                            printers.push(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut default_printer = None;
+        if let Ok(out) = Command::new("lpstat").arg("-d").output() {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if let Some((_, rhs)) = text.split_once(':') {
+                    let name = rhs.trim();
+                    if !name.is_empty() {
+                        default_printer = Some(name.to_string());
+                    }
+                }
+            }
+        }
+
+        (printers, default_printer)
+    }
+
+    fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+        let mut out = Vec::with_capacity(input.len() * 3 / 4);
+        let mut buf: u32 = 0;
+        let mut bits: u8 = 0;
+
+        for b in input.bytes() {
+            let val = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                b'=' => break,
+                b' ' | b'\n' | b'\r' | b'\t' => continue,
+                _ => return Err("Invalid base64 character".to_string()),
+            };
+            buf = (buf << 6) | (val as u32);
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push(((buf >> bits) & 0xff) as u8);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn handle_message(app: &tauri::AppHandle, payload: &str) -> Result<String, String> {
+        let json: serde_json::Value =
+            serde_json::from_str(payload).map_err(|e| format!("Invalid JSON: {e}"))?;
+
+        let action = json["action"].as_str().unwrap_or("print");
+        let pdf_b64 = json["pdfBase64"]
+            .as_str()
+            .ok_or_else(|| "Missing pdfBase64".to_string())?;
+        let pdf_bytes = decode_base64(pdf_b64)?;
+
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+
+        if action == "save_pdf" {
+            let dir = app
+                .path()
+                .download_dir()
+                .unwrap_or_else(|_| std::env::temp_dir());
+            let path = dir.join(format!("ErpPlan-{ts}.pdf"));
+            std::fs::write(&path, &pdf_bytes).map_err(|e| format!("Write failed: {e}"))?;
+            return Ok(format!("Saved PDF to {}", path.display()));
+        }
+
+        let tmp_path = std::env::temp_dir().join(format!("erpplan-print-{ts}.pdf"));
+        std::fs::write(&tmp_path, &pdf_bytes).map_err(|e| format!("Write failed: {e}"))?;
+
+        let printer = json["printer"].as_str().unwrap_or("");
+        let copies = json["copies"].as_u64().unwrap_or(1).clamp(1, 99);
+        let paper = json["paper"].as_str().unwrap_or("A4");
+
+        let mut cmd = Command::new("lp");
+        if !printer.is_empty() {
+            cmd.arg("-d").arg(printer);
+        }
+        cmd.arg("-n").arg(copies.to_string());
+        match paper {
+            "A4" => {
+                cmd.arg("-o").arg("media=A4");
+            }
+            "A5" => {
+                cmd.arg("-o").arg("media=A5");
+            }
+            "Letter" => {
+                cmd.arg("-o").arg("media=Letter");
+            }
+            _ => {}
+        }
+        cmd.arg(&tmp_path);
+
+        let output = cmd
+            .output()
+            .map_err(|e| format!("Failed to run lp: {e}"))?;
+
+        if output.status.success() {
+            let target = if printer.is_empty() {
+                "default printer"
+            } else {
+                printer
+            };
+            Ok(format!("Print job sent to {target}"))
+        } else {
+            let err_msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            Err(if err_msg.is_empty() {
+                "CUPS print command failed".to_string()
+            } else {
+                err_msg
+            })
+        }
+    }
+
+    pub fn build_init_script() -> String {
+        let (printers, default_printer) = list_cups_printers();
+        let printers_json = serde_json::to_string(&printers).unwrap_or_else(|_| "[]".to_string());
+        let default_json =
+            serde_json::to_string(&default_printer).unwrap_or_else(|_| "null".to_string());
+
+        let mut script = String::with_capacity(HTML2CANVAS_JS.len() + JSPDF_JS.len() + 16384);
+        script.push_str(HTML2CANVAS_JS);
+        script.push('\n');
+        script.push_str(JSPDF_JS);
+        script.push('\n');
+        script.push_str(&format!(
+            "window.__ERPPLAN_CUPS_PRINTERS = {printers_json};\nwindow.__ERPPLAN_DEFAULT_PRINTER = {default_json};\n"
+        ));
+        script.push_str(PRINT_UI_JS);
+        script
+    }
+
+    const PRINT_UI_JS: &str = r#"
+(function () {
+  if (window.__tauriPrintModalInstalled) return;
+  window.__tauriPrintModalInstalled = true;
+
+  function buildPrintableDocHtml(sourceDoc, bodyHtml, dirAttr, bodyClass) {
+    var headParts = ['<meta charset="UTF-8">', '<base href="https://erpplan.xyz/">'];
+    if (sourceDoc && sourceDoc.head) {
+      var nodes = sourceDoc.head.querySelectorAll('style, link[rel="stylesheet"]');
+      for (var i = 0; i < nodes.length; i++) {
+        headParts.push(nodes[i].outerHTML);
+      }
+    }
+    headParts.push(
+      '<style>' +
+      'html, body { background: #ffffff !important; color: #000000 !important; margin: 0 !important; padding: 12px !important; width: 100% !important; box-sizing: border-box !important; }' +
+      '.no-print, .modal-backdrop { display: none !important; }' +
+      '* { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }' +
+      '</style>'
+    );
+    var dir = dirAttr ? ' dir="' + dirAttr.replace(/"/g, '') + '"' : ' dir="rtl"';
+    var cls = bodyClass ? ' class="' + bodyClass.replace(/"/g, '') + '"' : '';
+    return '<!doctype html><html' + dir + '><head>' + headParts.join('\n') + '</head><body' + cls + '>' + bodyHtml + '</body></html>';
+  }
+
+  function capturePrintableHtml() {
+    var iframes = document.querySelectorAll('iframe');
+    for (var i = iframes.length - 1; i >= 0; i--) {
+      try {
+        var ifr = iframes[i];
+        var doc = ifr.contentDocument || (ifr.contentWindow && ifr.contentWindow.document);
+        if (doc && doc.body && doc.body.innerHTML && doc.body.innerHTML.trim().length > 0) {
+          var dir = (doc.documentElement && doc.documentElement.getAttribute('dir')) || doc.body.getAttribute('dir') || document.documentElement.getAttribute('dir') || 'rtl';
+          var clone = doc.body.cloneNode(true);
+          var scripts = clone.querySelectorAll('script');
+          for (var s = 0; s < scripts.length; s++) scripts[s].remove();
+          return buildPrintableDocHtml(doc, clone.innerHTML, dir, doc.body.className || '');
+        }
+      } catch (e) {}
+    }
+
+    var receipt = document.getElementById('receipt_section');
+    var targetEl = (receipt && receipt.innerHTML && receipt.innerHTML.trim().length > 0) ? receipt : document.body;
+    var mainDir = document.documentElement.getAttribute('dir') || document.body.getAttribute('dir') || 'rtl';
+    var mainClone = targetEl.cloneNode(true);
+    var mainScripts = mainClone.querySelectorAll('script, #__erpplan_print_modal');
+    for (var m = 0; m < mainScripts.length; m++) mainScripts[m].remove();
+    return buildPrintableDocHtml(document, mainClone.innerHTML, mainDir, document.body.className || '');
+  }
+
+  function getPaperWidthMm(paper) {
+    if (paper === '80mm') return 80;
+    if (paper === 'A5') return 148;
+    if (paper === 'Letter') return 215.9;
+    return 210;
+  }
+
+  function getPaperHeightMm(paper) {
+    if (paper === 'A5') return 210;
+    if (paper === 'Letter') return 279.4;
+    return 297;
+  }
+
+  function setStatus(state, msg) {
+    var el = document.getElementById('__erpplan_print_status');
+    if (!el) return;
+    el.textContent = msg;
+    el.style.display = 'block';
+    if (state === 'loading') {
+      el.style.background = 'rgba(37,99,235,0.18)';
+      el.style.border = '1px solid rgba(59,130,246,0.45)';
+      el.style.color = '#93c5fd';
+    } else if (state === 'ok') {
+      el.style.background = 'rgba(16,185,129,0.15)';
+      el.style.border = '1px solid rgba(16,185,129,0.45)';
+      el.style.color = '#6ee7b7';
+    } else {
+      el.style.background = 'rgba(239,68,68,0.15)';
+      el.style.border = '1px solid rgba(239,68,68,0.45)';
+      el.style.color = '#fca5a5';
+    }
+  }
+
+  window.__tauriPrintStatus = function (ok, msg) {
+    setStatus(ok ? 'ok' : 'err', msg);
+    var printBtn = document.getElementById('__erpplan_btn_print');
+    var saveBtn = document.getElementById('__erpplan_btn_save');
+    if (printBtn) { printBtn.disabled = false; printBtn.style.opacity = '1'; }
+    if (saveBtn) { saveBtn.disabled = false; saveBtn.style.opacity = '1'; }
+  };
+
+  function generatePdfBase64(iframe, paper) {
+    var doc = iframe.contentDocument;
+    var target = doc.body;
+    return window.html2canvas(target, {
+      scale: 2,
+      useCORS: true,
+      allowTaint: false,
+      backgroundColor: '#ffffff',
+      logging: false,
+      windowWidth: target.scrollWidth,
+      windowHeight: target.scrollHeight
+    }).then(function (canvas) {
+      var jsPDF = window.jspdf && window.jspdf.jsPDF;
+      if (!jsPDF) throw new Error('jsPDF is not available');
+
+      var imgData = canvas.toDataURL('image/png');
+      var wMm = getPaperWidthMm(paper);
+      var imgHeightMm = (canvas.height * wMm) / canvas.width;
+
+      if (paper === '80mm') {
+        var hMm = Math.max(imgHeightMm + 4, 40);
+        var pdfThermal = new jsPDF({ orientation: 'p', unit: 'mm', format: [wMm, hMm] });
+        pdfThermal.addImage(imgData, 'PNG', 0, 0, wMm, imgHeightMm);
+        return pdfThermal.output('datauristring').split(',')[1];
+      }
+
+      var pageH = getPaperHeightMm(paper);
+      var pdf = new jsPDF({ orientation: 'p', unit: 'mm', format: paper.toLowerCase() });
+      var heightLeft = imgHeightMm;
+      var position = 0;
+
+      pdf.addImage(imgData, 'PNG', 0, position, wMm, imgHeightMm);
+      heightLeft -= pageH;
+
+      while (heightLeft > 1) {
+        position = heightLeft - imgHeightMm;
+        pdf.addPage();
+        pdf.addImage(imgData, 'PNG', 0, position, wMm, imgHeightMm);
+        heightLeft -= pageH;
+      }
+
+      return pdf.output('datauristring').split(',')[1];
+    });
+  }
+
+  function closeModal() {
+    var existing = document.getElementById('__erpplan_print_modal');
+    if (existing) existing.remove();
+  }
+
+  function openPrintPreviewModal(html) {
+    closeModal();
+
+    var savedPrinter = localStorage.getItem('__erpplan_printer') || window.__ERPPLAN_DEFAULT_PRINTER || '';
+    var savedPaper = localStorage.getItem('__erpplan_paper') || 'A4';
+    var savedZoom = localStorage.getItem('__erpplan_zoom') || '1';
+
+    var overlay = document.createElement('div');
+    overlay.id = '__erpplan_print_modal';
+    overlay.setAttribute('dir', 'ltr');
+    overlay.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:rgba(2,6,23,0.88);backdrop-filter:blur(6px);display:flex;flex-wrap:nowrap;font-family:Inter,system-ui,-apple-system,Segoe UI,sans-serif;color:#f8fafc;';
+
+    var modalCss = document.createElement('style');
+    modalCss.textContent = [
+      '#__erpplan_print_modal { color-scheme: dark; }',
+      '#__erpplan_print_modal * { box-sizing: border-box; }',
+      '#__erpplan_print_modal .ep-field-label { display:block; font-size:11px; font-weight:600; text-transform:uppercase; letter-spacing:0.06em; color:#94a3b8; margin-bottom:6px; }',
+      '#__erpplan_print_modal .ep-input { width:100%; background-color:#0f172a !important; color:#f8fafc !important; border:1px solid #334155; border-radius:8px; padding:9px 12px; font-size:13px; outline:none; transition:border-color .15s; }',
+      '#__erpplan_print_modal select.ep-input { -webkit-appearance:none; appearance:none; padding-right:34px; cursor:pointer; background-image:url("data:image/svg+xml,%3Csvg xmlns=\'http://www.w3.org/2000/svg\' width=\'16\' height=\'16\' viewBox=\'0 0 24 24\' fill=\'none\' stroke=\'%2394a3b8\' stroke-width=\'2\' stroke-linecap=\'round\' stroke-linejoin=\'round\'%3E%3Cpolyline points=\'6 9 12 15 18 9\'/%3E%3C/svg%3E"); background-repeat:no-repeat; background-position:right 10px center; background-size:16px; }',
+      '#__erpplan_print_modal select.ep-input option { background-color:#0f172a; color:#f8fafc; }',
+      '#__erpplan_print_modal .ep-input:focus { border-color:#3b82f6; }',
+      '#__erpplan_print_modal .ep-btn { width:100%; display:inline-flex; align-items:center; justify-content:center; gap:8px; border-radius:8px; padding:10px 14px; font-size:13px; font-weight:600; cursor:pointer; border:1px solid transparent; transition:all .15s; }',
+      '#__erpplan_print_modal .ep-btn:disabled { cursor:not-allowed; opacity:0.65; }',
+      '#__erpplan_print_modal .ep-btn-primary { background:#2563eb; color:#ffffff; }',
+      '#__erpplan_print_modal .ep-btn-primary:hover:not(:disabled) { background:#1d4ed8; }',
+      '#__erpplan_print_modal .ep-btn-secondary { background:#1e293b; color:#e2e8f0; border-color:#334155; }',
+      '#__erpplan_print_modal .ep-btn-secondary:hover:not(:disabled) { background:#334155; }',
+      '#__erpplan_print_modal .ep-btn-ghost { background:transparent; color:#94a3b8; border-color:#334155; }',
+      '#__erpplan_print_modal .ep-btn-ghost:hover { background:#1e293b; color:#f8fafc; }',
+      '@media (max-width: 780px) { #__erpplan_print_modal { flex-direction:column; } #__erpplan_sidebar { width:100% !important; max-height:46vh; overflow-y:auto; border-right:none !important; border-bottom:1px solid #1e293b; } }'
+    ].join('\n');
+    overlay.appendChild(modalCss);
+
+    var sidebar = document.createElement('aside');
+    sidebar.id = '__erpplan_sidebar';
+    sidebar.style.cssText = 'width:320px;flex-shrink:0;background:#0b1120;border-right:1px solid #1e293b;padding:24px 20px;display:flex;flex-direction:column;gap:20px;overflow-y:auto;';
+
+    var header = document.createElement('div');
+    header.style.cssText = 'display:flex;align-items:center;justify-content:space-between;padding-bottom:16px;border-bottom:1px solid #1e293b;';
+    header.innerHTML =
+      '<div style="display:flex;align-items:center;gap:10px;">' +
+        '<div style="width:36px;height:36px;border-radius:10px;background:rgba(37,99,235,0.16);border:1px solid rgba(59,130,246,0.35);display:flex;align-items:center;justify-content:center;color:#60a5fa;">' +
+          '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>' +
+        '</div>' +
+        '<div>' +
+          '<div style="font-size:15px;font-weight:700;color:#f8fafc;line-height:1.2;">Print Preview</div>' +
+          '<div style="font-size:12px;color:#64748b;margin-top:2px;">Erp Plan Desktop</div>' +
+        '</div>' +
+      '</div>';
+
+    var closeIconBtn = document.createElement('button');
+    closeIconBtn.type = 'button';
+    closeIconBtn.title = 'Close (Esc)';
+    closeIconBtn.textContent = '✕';
+    closeIconBtn.style.cssText = 'width:32px;height:32px;border-radius:8px;border:1px solid #1e293b;background:#0f172a;color:#94a3b8;font-size:14px;cursor:pointer;display:flex;align-items:center;justify-content:center;';
+    closeIconBtn.onclick = closeModal;
+    header.appendChild(closeIconBtn);
+    sidebar.appendChild(header);
+
+    var controls = document.createElement('div');
+    controls.style.cssText = 'display:flex;flex-direction:column;gap:16px;';
+
+    var printerWrap = document.createElement('div');
+    var printerLabel = document.createElement('label');
+    printerLabel.className = 'ep-field-label';
+    printerLabel.textContent = 'Destination';
+    var printerSelect = document.createElement('select');
+    printerSelect.className = 'ep-input';
+    var printers = window.__ERPPLAN_CUPS_PRINTERS || [];
+    if (printers.length === 0) {
+      var optDef = document.createElement('option');
+      optDef.value = '';
+      optDef.textContent = 'Default System Printer';
+      printerSelect.appendChild(optDef);
+    } else {
+      for (var i = 0; i < printers.length; i++) {
+        var opt = document.createElement('option');
+        opt.value = printers[i];
+        opt.textContent = printers[i];
+        if (printers[i] === savedPrinter) opt.selected = true;
+        printerSelect.appendChild(opt);
+      }
+    }
+    printerWrap.appendChild(printerLabel);
+    printerWrap.appendChild(printerSelect);
+    controls.appendChild(printerWrap);
+
+    var paperWrap = document.createElement('div');
+    var paperLabel = document.createElement('label');
+    paperLabel.className = 'ep-field-label';
+    paperLabel.textContent = 'Paper Size';
+    var paperSelect = document.createElement('select');
+    paperSelect.className = 'ep-input';
+    [
+      ['A4', 'A4 (210 × 297 mm)'],
+      ['A5', 'A5 (148 × 210 mm)'],
+      ['80mm', 'Thermal Roll (80 mm)'],
+      ['Letter', 'Letter (216 × 279 mm)']
+    ].forEach(function (item) {
+      var o = document.createElement('option');
+      o.value = item[0];
+      o.textContent = item[1];
+      if (item[0] === savedPaper) o.selected = true;
+      paperSelect.appendChild(o);
+    });
+    paperWrap.appendChild(paperLabel);
+    paperWrap.appendChild(paperSelect);
+    controls.appendChild(paperWrap);
+
+    var rowGrid = document.createElement('div');
+    rowGrid.style.cssText = 'display:grid;grid-template-columns:1fr 1fr;gap:12px;';
+
+    var copiesWrap = document.createElement('div');
+    var copiesLabel = document.createElement('label');
+    copiesLabel.className = 'ep-field-label';
+    copiesLabel.textContent = 'Copies';
+    var copiesInput = document.createElement('input');
+    copiesInput.className = 'ep-input';
+    copiesInput.type = 'number';
+    copiesInput.min = '1';
+    copiesInput.max = '99';
+    copiesInput.value = '1';
+    copiesWrap.appendChild(copiesLabel);
+    copiesWrap.appendChild(copiesInput);
+
+    var zoomWrap = document.createElement('div');
+    var zoomLabel = document.createElement('label');
+    zoomLabel.className = 'ep-field-label';
+    zoomLabel.textContent = 'Preview Zoom';
+    var zoomSelect = document.createElement('select');
+    zoomSelect.className = 'ep-input';
+    [['0.75', '75%'], ['0.9', '90%'], ['1', '100%'], ['1.2', '120%']].forEach(function (z) {
+      var zo = document.createElement('option');
+      zo.value = z[0];
+      zo.textContent = z[1];
+      if (z[0] === savedZoom) zo.selected = true;
+      zoomSelect.appendChild(zo);
+    });
+    zoomWrap.appendChild(zoomLabel);
+    zoomWrap.appendChild(zoomSelect);
+
+    rowGrid.appendChild(copiesWrap);
+    rowGrid.appendChild(zoomWrap);
+    controls.appendChild(rowGrid);
+    sidebar.appendChild(controls);
+
+    var statusBar = document.createElement('div');
+    statusBar.id = '__erpplan_print_status';
+    statusBar.style.cssText = 'display:none;padding:10px 12px;border-radius:8px;font-size:12px;line-height:1.4;word-break:break-word;';
+    sidebar.appendChild(statusBar);
+
+    var actions = document.createElement('div');
+    actions.style.cssText = 'margin-top:auto;display:flex;flex-direction:column;gap:10px;padding-top:16px;border-top:1px solid #1e293b;';
+
+    var printBtn = document.createElement('button');
+    printBtn.id = '__erpplan_btn_print';
+    printBtn.type = 'button';
+    printBtn.className = 'ep-btn ep-btn-primary';
+    printBtn.innerHTML = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg><span>Print</span>';
+
+    var saveBtn = document.createElement('button');
+    saveBtn.id = '__erpplan_btn_save';
+    saveBtn.type = 'button';
+    saveBtn.className = 'ep-btn ep-btn-secondary';
+    saveBtn.innerHTML = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><span>Save as PDF</span>';
+
+    var cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'ep-btn ep-btn-ghost';
+    cancelBtn.textContent = 'Cancel';
+    cancelBtn.onclick = closeModal;
+
+    actions.appendChild(printBtn);
+    actions.appendChild(saveBtn);
+    actions.appendChild(cancelBtn);
+    sidebar.appendChild(actions);
+
+    var stage = document.createElement('main');
+    stage.style.cssText = 'flex:1;overflow:auto;padding:32px;display:flex;justify-content:center;align-items:flex-start;background:radial-gradient(circle at top,#1e293b 0%,#020617 70%);';
+
+    var sheet = document.createElement('div');
+    sheet.style.cssText = 'background:#ffffff;box-shadow:0 24px 60px rgba(0,0,0,0.6);border-radius:6px;overflow:hidden;transform-origin:top center;transition:width 0.15s ease,transform 0.15s ease;';
+
+    var previewIframe = document.createElement('iframe');
+    previewIframe.id = '__erpplan_print_iframe';
+    previewIframe.style.cssText = 'width:100%;min-height:80vh;border:0;display:block;background:#ffffff;';
+    sheet.appendChild(previewIframe);
+    stage.appendChild(sheet);
+
+    overlay.appendChild(sidebar);
+    overlay.appendChild(stage);
+    document.body.appendChild(overlay);
+
+    function applyPreviewLayout() {
+      var p = paperSelect.value;
+      var z = zoomSelect.value;
+      localStorage.setItem('__erpplan_paper', p);
+      localStorage.setItem('__erpplan_zoom', z);
+      sheet.style.width = getPaperWidthMm(p) + 'mm';
+      sheet.style.transform = 'scale(' + z + ')';
+    }
+    applyPreviewLayout();
+    paperSelect.onchange = applyPreviewLayout;
+    zoomSelect.onchange = applyPreviewLayout;
+    printerSelect.onchange = function () {
+      localStorage.setItem('__erpplan_printer', printerSelect.value);
+    };
+
+    previewIframe.onload = function () {
+      try {
+        var h = previewIframe.contentDocument.body.scrollHeight;
+        if (h > 200) previewIframe.style.height = (h + 32) + 'px';
+      } catch (e) {}
+    };
+    previewIframe.srcdoc = html;
+
+    function runAction(action) {
+      var handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.erpplan_print;
+      if (!handler) {
+        setStatus('err', 'Print bridge is unavailable');
+        return;
+      }
+      printBtn.disabled = true;
+      saveBtn.disabled = true;
+      setStatus('loading', action === 'save_pdf' ? 'Generating PDF...' : 'Sending print job...');
+      var paper = paperSelect.value;
+      generatePdfBase64(previewIframe, paper)
+        .then(function (pdfBase64) {
+          handler.postMessage(JSON.stringify({
+            action: action,
+            printer: printerSelect.value,
+            copies: parseInt(copiesInput.value, 10) || 1,
+            paper: paper,
+            pdfBase64: pdfBase64
+          }));
+        })
+        .catch(function (err) {
+          window.__tauriPrintStatus(false, 'PDF generation failed: ' + (err && err.message ? err.message : err));
+        });
+    }
+
+    printBtn.onclick = function () { runAction('print'); };
+    saveBtn.onclick = function () { runAction('save_pdf'); };
+
+    var onKeyDown = function (e) {
+      if (e.key === 'Escape') {
+        document.removeEventListener('keydown', onKeyDown);
+        closeModal();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+  }
+
+  window.__tauriCaptureAndPrint = function () {
+    var html = capturePrintableHtml();
+    openPrintPreviewModal(html);
+    return true;
+  };
+
+  window.print = function () {
+    window.__tauriCaptureAndPrint();
+  };
+})();
+"#;
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            let start_url: Url = APP_URL.parse().expect("valid start URL");
+            let app_handle = app.handle().clone();
+            let app_handle_new_win = app.handle().clone();
+            let app_handle_dl = app.handle().clone();
+
+            let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(start_url))
+                .title("Erp Plan")
+                .inner_size(1280.0, 820.0)
+                .min_inner_size(375.0, 600.0)
+                .center();
+
+            #[cfg(target_os = "linux")]
+            let builder = builder.initialization_script(linux_print::build_init_script());
+
+            #[allow(unused_variables)]
+            let main_window = builder
+                .on_navigation(move |url| {
+                    if is_internal_url(url) {
+                        true
+                    } else {
+                        let _ = app_handle.opener().open_url(url.as_str(), None::<&str>);
+                        false
+                    }
+                })
+                .on_new_window(move |url, _features| {
+                    if is_internal_url(&url) {
+                        tauri::webview::NewWindowResponse::Allow
+                    } else {
+                        let _ = app_handle_new_win
+                            .opener()
+                            .open_url(url.as_str(), None::<&str>);
+                        tauri::webview::NewWindowResponse::Deny
+                    }
+                })
+                .on_download(move |_webview, event| {
+                    match event {
+                        DownloadEvent::Requested { url: _, destination } => {
+                            if let Ok(downloads_dir) = app_handle_dl.path().download_dir() {
+                                if let Some(file_name) = destination.file_name().map(|n| n.to_os_string()) {
+                                    *destination = downloads_dir.join(file_name);
+                                } else {
+                                    *destination = downloads_dir.join("erpplan-file");
+                                }
+                            }
+                            true
+                        }
+                        DownloadEvent::Finished {
+                            url: _,
+                            path: Some(path),
+                            success: true,
+                        } => {
+                            let _ = app_handle_dl
+                                .opener()
+                                .open_path(path.to_string_lossy().as_ref(), None::<&str>);
+                            true
+                        }
+                        _ => true,
+                    }
+                })
+                .build()?;
+
+            #[cfg(target_os = "linux")]
+            {
+                let app_handle_print = app.handle().clone();
+                let _ = main_window.with_webview(move |platform_webview| {
+                    use webkit2gtk::{UserContentManagerExt, WebViewExt};
+                    let wv = platform_webview.inner();
+
+                    if let Some(ucm) = wv.user_content_manager() {
+                        let wv_for_msg = wv.clone();
+                        let app_for_msg = app_handle_print.clone();
+                        ucm.register_script_message_handler("erpplan_print");
+                        ucm.connect_script_message_received(Some("erpplan_print"), move |_ucm, res| {
+                            if let Some(val) = res.js_value() {
+                                let payload = val.to_string();
+                                let status_js = match linux_print::handle_message(&app_for_msg, &payload) {
+                                    Ok(msg) => format!(
+                                        "window.__tauriPrintStatus && window.__tauriPrintStatus(true, {});",
+                                        serde_json::to_string(&msg).unwrap_or_else(|_| "\"تم\"".to_string())
+                                    ),
+                                    Err(err) => format!(
+                                        "window.__tauriPrintStatus && window.__tauriPrintStatus(false, {});",
+                                        serde_json::to_string(&err).unwrap_or_else(|_| "\"خطأ\"".to_string())
+                                    ),
+                                };
+                                wv_for_msg.evaluate_javascript(
+                                    &status_js,
+                                    None,
+                                    None,
+                                    None::<&webkit2gtk::gio::Cancellable>,
+                                    |_| {},
+                                );
+                            }
+                        });
+                    }
+
+                    wv.connect_print(|wv, _print_op| {
+                        wv.evaluate_javascript(
+                            "window.__tauriCaptureAndPrint && window.__tauriCaptureAndPrint();",
+                            None,
+                            None,
+                            None::<&webkit2gtk::gio::Cancellable>,
+                            |res| {
+                                if let Err(err) = res {
+                                    eprintln!("[ErpPlan Print] JS eval failed: {err}");
+                                }
+                            },
+                        );
+                        true
+                    });
+                });
+            }
+
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running Erp Plan application");
+}
