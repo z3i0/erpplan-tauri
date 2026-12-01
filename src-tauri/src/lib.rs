@@ -1,10 +1,66 @@
-use tauri::{webview::DownloadEvent, Manager, WebviewUrl, WebviewWindowBuilder};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+use tauri::{
+    webview::{DownloadEvent, PageLoadEvent},
+    Manager, WebviewUrl, WebviewWindowBuilder,
+};
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::UpdaterExt;
 use url::Url;
 
 const APP_URL: &str = "https://erpplan.xyz/home";
 const ALLOWED_HOST: &str = "erpplan.xyz";
+
+struct SplashState {
+    main_loaded: AtomicBool,
+    splash_ready: AtomicBool,
+    handed_off: AtomicBool,
+    load_seq: AtomicUsize,
+}
+
+fn try_handoff_to_main(app: &tauri::AppHandle) {
+    let state = app.state::<SplashState>();
+    if !state.main_loaded.load(Ordering::SeqCst) || !state.splash_ready.load(Ordering::SeqCst) {
+        return;
+    }
+    if state.handed_off.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.show();
+        let _ = main_win.set_focus();
+    }
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        std::thread::sleep(Duration::from_millis(80));
+        if let Some(splash_win) = app_clone.get_webview_window("splash") {
+            let _ = splash_win.close();
+        }
+    });
+}
+
+#[tauri::command]
+fn close_splash(app: tauri::AppHandle) {
+    if let Some(splash_win) = app.get_webview_window("splash") {
+        let _ = splash_win.close();
+    }
+}
+
+#[tauri::command]
+fn enter_app(app: tauri::AppHandle) {
+    let state = app.state::<SplashState>();
+    state.splash_ready.store(true, Ordering::SeqCst);
+
+    if !state.main_loaded.load(Ordering::SeqCst) {
+        if let Some(main_win) = app.get_webview_window("main") {
+            if let Ok(url) = APP_URL.parse::<Url>() {
+                let _ = main_win.navigate(url);
+            }
+        }
+    }
+
+    try_handoff_to_main(&app);
+}
 
 #[tauri::command]
 async fn check_connection() -> bool {
@@ -624,9 +680,15 @@ async fn check_for_updates(app: tauri::AppHandle) -> Result<(), Box<dyn std::err
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(SplashState {
+            main_loaded: AtomicBool::new(false),
+            splash_ready: AtomicBool::new(false),
+            handed_off: AtomicBool::new(false),
+            load_seq: AtomicUsize::new(0),
+        })
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .invoke_handler(tauri::generate_handler![check_connection])
+        .invoke_handler(tauri::generate_handler![check_connection, enter_app, close_splash])
         .setup(|app| {
             let update_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -634,16 +696,48 @@ pub fn run() {
                     eprintln!("[Madar Updater] Update check failed: {err}");
                 }
             });
-            let _start_url: Url = APP_URL.parse().expect("valid start URL");
+            let start_url: Url = APP_URL.parse().expect("valid start URL");
             let app_handle = app.handle().clone();
             let app_handle_new_win = app.handle().clone();
             let app_handle_dl = app.handle().clone();
+            let app_handle_load = app.handle().clone();
 
-            let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+            WebviewWindowBuilder::new(app, "splash", WebviewUrl::App("index.html".into()))
+                .title("Madar")
+                .inner_size(440.0, 480.0)
+                .resizable(false)
+                .decorations(false)
+                .always_on_top(true)
+                .center()
+                .build()?;
+
+            let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(start_url))
                 .title("Madar")
                 .inner_size(1280.0, 820.0)
                 .min_inner_size(375.0, 600.0)
-                .center();
+                .visible(false)
+                .center()
+                .on_page_load(move |_window, payload| {
+                    let state = app_handle_load.state::<SplashState>();
+                    match payload.event() {
+                        PageLoadEvent::Started => {
+                            state.load_seq.fetch_add(1, Ordering::SeqCst);
+                            state.main_loaded.store(false, Ordering::SeqCst);
+                        }
+                        PageLoadEvent::Finished => {
+                            let seq = state.load_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                            let app_for_settle = app_handle_load.clone();
+                            tauri::async_runtime::spawn_blocking(move || {
+                                std::thread::sleep(Duration::from_millis(700));
+                                let s = app_for_settle.state::<SplashState>();
+                                if s.load_seq.load(Ordering::SeqCst) == seq {
+                                    s.main_loaded.store(true, Ordering::SeqCst);
+                                    try_handoff_to_main(&app_for_settle);
+                                }
+                            });
+                        }
+                    }
+                });
 
             #[cfg(target_os = "linux")]
             let builder = builder.initialization_script(linux_print::build_init_script());

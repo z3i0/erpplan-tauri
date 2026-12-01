@@ -3,7 +3,8 @@
   "identifier": "default",
   "description": "Default capability for the Erp Plan main window",
   "windows": [
-    "main"
+    "main",
+    "splash"
   ],
   "permissions": [
     "core:default",

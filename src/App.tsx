@@ -1,11 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Loader2, RefreshCw, WifiOff } from "lucide-react";
+import { AnimatePresence, motion } from "motion/react";
+import { RefreshCw, WifiOff, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardFooter, CardHeader } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
 
 const TARGET_URL = "https://erpplan.xyz/home";
+const MIN_SPLASH_MS = 800;
+const LOGO_PATH =
+  "M 160.0 378.9 A 156 156 0 0 1 256.0 100.0 C 280.0 100.0 320.0 160.0 320.0 256.0 A 64 64 0 0 1 192.0 256.0 C 192.0 160.0 412.0 100.0 412.0 256.0 A 156 156 0 0 1 352.0 378.9";
 
 declare global {
   interface Window {
@@ -15,6 +19,55 @@ declare global {
       };
     };
   }
+}
+
+function MadarLogoSvg({
+  size,
+  animated = false,
+}: {
+  size: number;
+  animated?: boolean;
+}) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 512 512" fill="none">
+      {animated ? (
+        <motion.path
+          d={LOGO_PATH}
+          stroke="#0B2D26"
+          strokeWidth="48"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          initial={{ pathLength: 0, opacity: 0.3 }}
+          animate={{ pathLength: 1, opacity: 1 }}
+          transition={{ duration: 0.55, ease: [0.22, 1, 0.36, 1] }}
+        />
+      ) : (
+        <path
+          d={LOGO_PATH}
+          stroke="#0B2D26"
+          strokeWidth="48"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      )}
+    </svg>
+  );
+}
+
+async function closeSplashWindow(): Promise<void> {
+  const invoke = window.__TAURI__?.core?.invoke;
+  if (typeof invoke === "function") {
+    await invoke("close_splash");
+  }
+}
+
+async function enterMainApp(): Promise<void> {
+  const invoke = window.__TAURI__?.core?.invoke;
+  if (typeof invoke === "function") {
+    await invoke("enter_app");
+    return;
+  }
+  window.location.replace(TARGET_URL);
 }
 
 async function checkServerReachable(): Promise<boolean> {
@@ -30,10 +83,11 @@ async function checkServerReachable(): Promise<boolean> {
 }
 
 export function App() {
-  const [status, setStatus] = useState<"checking" | "offline">("checking");
+  const [status, setStatus] = useState<"splash" | "offline">("splash");
   const [isRetrying, setIsRetrying] = useState(false);
   const inFlightRef = useRef(false);
   const timerRef = useRef<number | null>(null);
+  const mountTimeRef = useRef<number>(Date.now());
 
   const attemptConnect = useCallback(async (manual: boolean) => {
     if (inFlightRef.current) return;
@@ -49,15 +103,20 @@ export function App() {
     }
 
     const ok = await checkServerReachable();
-    inFlightRef.current = false;
-    setIsRetrying(false);
 
     if (ok) {
-      window.location.replace(TARGET_URL);
+      const elapsed = Date.now() - mountTimeRef.current;
+      const remaining = Math.max(0, MIN_SPLASH_MS - elapsed);
+      window.setTimeout(() => {
+        void enterMainApp();
+      }, remaining);
       return;
     }
 
+    inFlightRef.current = false;
+    setIsRetrying(false);
     setStatus("offline");
+
     timerRef.current = window.setTimeout(() => {
       void attemptConnect(false);
     }, 8000);
@@ -80,89 +139,108 @@ export function App() {
   }, [attemptConnect]);
 
   return (
-    <main className="min-h-screen w-full flex items-center justify-center p-4 bg-background bg-[radial-gradient(circle_at_50%_0%,rgba(11,45,38,0.04)_0%,transparent_60%)]">
-      <div className="w-full max-w-[420px]">
-        <Card className="p-6 sm:p-8 items-center text-center shadow-[0_8px_30px_-12px_rgba(11,45,38,0.12)]">
-          <CardHeader className="p-0 items-center gap-4">
-            <div className="flex items-center gap-2">
-              <span
-                className="w-8 h-8 rounded-lg bg-background border border-border flex items-center justify-center shrink-0"
-                aria-hidden="true"
-              >
-                <svg width="20" height="20" viewBox="0 0 512 512" fill="none">
-                  <path
-                    d="M 160.0 378.9 A 156 156 0 0 1 256.0 100.0 C 280.0 100.0 320.0 160.0 320.0 256.0 A 64 64 0 0 1 192.0 256.0 C 192.0 160.0 412.0 100.0 412.0 256.0 A 156 156 0 0 1 352.0 378.9"
-                    stroke="#0B2D26"
-                    strokeWidth="48"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  />
-                </svg>
-              </span>
-              <span className="text-sm font-semibold tracking-tight text-foreground">
-                Madar
-              </span>
+    <main className="min-h-screen w-full flex items-center justify-center p-4 bg-background bg-[radial-gradient(circle_at_50%_45%,rgba(11,45,38,0.05)_0%,transparent_60%)] overflow-hidden">
+      <AnimatePresence mode="wait">
+        {status === "splash" ? (
+          <motion.div
+            key="splash"
+            initial={{ opacity: 0, scale: 0.92 }}
+            animate={{ opacity: 1, scale: 1 }}
+            exit={{ opacity: 0, scale: 0.96 }}
+            transition={{ duration: 0.3, ease: [0.22, 1, 0.36, 1] }}
+            className="flex flex-col items-center gap-4 select-none"
+            aria-label="Loading Madar"
+          >
+            <div className="w-24 h-24 rounded-[24px] bg-card border border-border shadow-[0_14px_34px_-12px_rgba(11,45,38,0.16)] flex items-center justify-center">
+              <MadarLogoSvg size={58} animated />
             </div>
-
-            <div
-              className="w-16 h-16 rounded-full bg-muted border border-border flex items-center justify-center text-primary"
-              aria-hidden="true"
+            <motion.span
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ delay: 0.18, duration: 0.28, ease: "easeOut" }}
+              className="text-base font-semibold tracking-tight text-foreground"
             >
-              {status === "checking" ? (
-                <Loader2 className="w-6 h-6 animate-spin" />
-              ) : (
-                <WifiOff className="w-6 h-6 stroke-[1.8]" />
-              )}
-            </div>
-
-            <Badge variant="secondary">
-              <span
-                className={
-                  status === "checking"
-                    ? "w-2 h-2 rounded-full bg-primary animate-pulse"
-                    : "w-2 h-2 rounded-full bg-zinc-400"
-                }
-              />
-              <span>
-                {status === "checking" ? "Checking connection" : "Offline"}
-              </span>
-            </Badge>
-          </CardHeader>
-
-          <CardContent className="p-0 flex flex-col items-center gap-2" aria-live="polite">
-            <h1 className="text-xl font-semibold tracking-tight text-foreground">
-              {status === "checking"
-                ? "Connecting to server..."
-                : "No internet connection"}
-            </h1>
-            <p className="text-sm leading-relaxed text-muted-foreground max-w-[320px]">
-              {status === "checking"
-                ? "Please wait a moment while we prepare your workspace."
-                : "Unable to reach the Madar server right now. Check your network connection and try again."}
-            </p>
-          </CardContent>
-
-          {status === "offline" && (
-            <CardFooter className="p-0 w-full flex-col gap-4">
-              <Separator />
-              <Button
+              Madar
+            </motion.span>
+          </motion.div>
+        ) : (
+          <motion.div
+            key="offline"
+            initial={{ opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
+            className="w-full max-w-[420px]"
+          >
+            <Card className="relative p-6 sm:p-8 items-center text-center shadow-[0_8px_30px_-12px_rgba(11,45,38,0.12)]">
+              <button
                 type="button"
-                className="w-full"
-                disabled={isRetrying}
-                onClick={() => void attemptConnect(true)}
+                aria-label="Close"
+                onClick={() => void closeSplashWindow()}
+                className="absolute top-3 right-3 w-8 h-8 rounded-md flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-muted transition-colors cursor-pointer"
               >
-                <RefreshCw
-                  className={isRetrying ? "w-4 h-4 animate-spin" : "w-4 h-4"}
-                />
-                <span>{isRetrying ? "Checking..." : "Try again"}</span>
-              </Button>
-              <p className="text-xs text-muted-foreground">
-                Will automatically reconnect once you are back online.
-              </p>
-            </CardFooter>
-          )}
-        </Card>
-      </div>
+                <X className="w-4 h-4" />
+              </button>
+              <CardHeader className="p-0 items-center gap-4">
+                <div className="flex items-center gap-2">
+                  <span
+                    className="w-8 h-8 rounded-lg bg-background border border-border flex items-center justify-center shrink-0"
+                    aria-hidden="true"
+                  >
+                    <MadarLogoSvg size={20} />
+                  </span>
+                  <span className="text-sm font-semibold tracking-tight text-foreground">
+                    Madar
+                  </span>
+                </div>
+
+                <div
+                  className="w-16 h-16 rounded-full bg-muted border border-border flex items-center justify-center text-primary"
+                  aria-hidden="true"
+                >
+                  <WifiOff className="w-6 h-6 stroke-[1.8]" />
+                </div>
+
+                <Badge variant="secondary">
+                  <span className="w-2 h-2 rounded-full bg-zinc-400" />
+                  <span>Offline</span>
+                </Badge>
+              </CardHeader>
+
+              <CardContent
+                className="p-0 flex flex-col items-center gap-2"
+                aria-live="polite"
+              >
+                <h1 className="text-xl font-semibold tracking-tight text-foreground">
+                  No internet connection
+                </h1>
+                <p className="text-sm leading-relaxed text-muted-foreground max-w-[320px]">
+                  Unable to reach the Madar server right now. Check your network
+                  connection and try again.
+                </p>
+              </CardContent>
+
+              <CardFooter className="p-0 w-full flex-col gap-4">
+                <Separator />
+                <Button
+                  type="button"
+                  className="w-full"
+                  disabled={isRetrying}
+                  onClick={() => void attemptConnect(true)}
+                >
+                  <RefreshCw
+                    className={isRetrying ? "w-4 h-4 animate-spin" : "w-4 h-4"}
+                  />
+                  <span>{isRetrying ? "Checking..." : "Try again"}</span>
+                </Button>
+                <p className="text-xs text-muted-foreground">
+                  Will automatically reconnect once you are back online.
+                </p>
+              </CardFooter>
+            </Card>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </main>
   );
 }
