@@ -86,7 +86,13 @@ fn is_internal_url(url: &Url) -> bool {
     match url.scheme() {
         "http" | "https" => url
             .host_str()
-            .map(|host| host == ALLOWED_HOST || host.ends_with(&format!(".{ALLOWED_HOST}")))
+            .map(|host| {
+                host == ALLOWED_HOST
+                    || host.ends_with(&format!(".{ALLOWED_HOST}"))
+                    || host == "tauri.localhost"
+                    || host.ends_with(".tauri.localhost")
+                    || host == "localhost"
+            })
             .unwrap_or(false),
         "tauri" | "about" | "blob" | "data" => true,
         _ => false,
