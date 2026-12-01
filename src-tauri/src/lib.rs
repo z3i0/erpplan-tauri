@@ -1,8 +1,10 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tauri::{
     webview::{DownloadEvent, PageLoadEvent},
-    Manager, WebviewUrl, WebviewWindowBuilder,
+    Manager, PhysicalSize, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::UpdaterExt;
@@ -10,12 +12,93 @@ use url::Url;
 
 const APP_URL: &str = "https://erpplan.xyz/home";
 const ALLOWED_HOST: &str = "erpplan.xyz";
+static CHILD_WINDOW_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SavedWindowState {
+    width: u32,
+    height: u32,
+    x: Option<i32>,
+    y: Option<i32>,
+    maximized: bool,
+}
+
+fn window_state_path(app: &tauri::AppHandle) -> Option<PathBuf> {
+    app.path()
+        .app_config_dir()
+        .ok()
+        .map(|dir| dir.join("window-state.json"))
+}
+
+fn load_window_state(app: &tauri::AppHandle) -> Option<SavedWindowState> {
+    let path = window_state_path(app)?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    let state: SavedWindowState = serde_json::from_str(&raw).ok()?;
+    if state.width < 375 || state.height < 600 {
+        return None;
+    }
+    Some(state)
+}
+
+fn save_window_state(window: &tauri::Window) {
+    if window.label() != "main" {
+        return;
+    }
+    let app = window.app_handle();
+    let Some(path) = window_state_path(app) else {
+        return;
+    };
+    let maximized = window.is_maximized().unwrap_or(false);
+    let prev = load_window_state(app);
+
+    let (width, height, x, y) = if maximized {
+        if let Some(p) = prev {
+            (p.width, p.height, p.x, p.y)
+        } else {
+            (1280, 820, None, None)
+        }
+    } else {
+        let scale = window.scale_factor().unwrap_or(1.0);
+        let size = window
+            .inner_size()
+            .unwrap_or(PhysicalSize::new(1280, 820))
+            .to_logical::<u32>(scale);
+        let pos = window
+            .outer_position()
+            .ok()
+            .map(|p| p.to_logical::<i32>(scale));
+        if size.width < 375 || size.height < 600 {
+            return;
+        }
+        (
+            size.width,
+            size.height,
+            pos.map(|p| p.x),
+            pos.map(|p| p.y),
+        )
+    };
+
+    let state = SavedWindowState {
+        width,
+        height,
+        x,
+        y,
+        maximized,
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&state) {
+        let _ = std::fs::write(path, json);
+    }
+}
 
 struct SplashState {
     main_loaded: AtomicBool,
     splash_ready: AtomicBool,
     handed_off: AtomicBool,
     load_seq: AtomicUsize,
+    restore_maximized: AtomicBool,
 }
 
 fn try_handoff_to_main(app: &tauri::AppHandle) {
@@ -28,6 +111,9 @@ fn try_handoff_to_main(app: &tauri::AppHandle) {
     }
     if let Some(main_win) = app.get_webview_window("main") {
         let _ = main_win.show();
+        if state.restore_maximized.load(Ordering::SeqCst) {
+            let _ = main_win.maximize();
+        }
         let _ = main_win.set_focus();
     }
     let app_clone = app.clone();
@@ -776,6 +862,68 @@ async fn check_for_updates(app: tauri::AppHandle) -> Result<(), Box<dyn std::err
     app.restart();
 }
 
+fn open_child_window(app: &tauri::AppHandle, url: Url) {
+    let seq = CHILD_WINDOW_SEQ.fetch_add(1, Ordering::SeqCst);
+    let label = format!("madar-win-{seq}");
+    let app_for_nav = app.clone();
+    let app_for_new = app.clone();
+    let app_for_dl = app.clone();
+
+    let builder = WebviewWindowBuilder::new(app, label, WebviewUrl::External(url))
+        .title("Madar")
+        .inner_size(1100.0, 760.0)
+        .min_inner_size(375.0, 600.0)
+        .center();
+
+    #[cfg(target_os = "linux")]
+    let builder = builder.initialization_script(linux_print::build_init_script());
+
+    let _ = builder
+        .on_navigation(move |nav_url| {
+            if is_internal_url(nav_url) {
+                true
+            } else if matches!(nav_url.scheme(), "http" | "https") {
+                open_child_window(&app_for_nav, nav_url.clone());
+                false
+            } else {
+                let _ = app_for_nav.opener().open_url(nav_url.as_str(), None::<&str>);
+                false
+            }
+        })
+        .on_new_window(move |new_url, _features| {
+            if matches!(new_url.scheme(), "http" | "https") {
+                open_child_window(&app_for_new, new_url);
+            } else {
+                let _ = app_for_new.opener().open_url(new_url.as_str(), None::<&str>);
+            }
+            tauri::webview::NewWindowResponse::Deny
+        })
+        .on_download(move |_webview, event| match event {
+            DownloadEvent::Requested { url: _, destination } => {
+                if let Ok(downloads_dir) = app_for_dl.path().download_dir() {
+                    if let Some(file_name) = destination.file_name().map(|n| n.to_os_string()) {
+                        *destination = downloads_dir.join(file_name);
+                    } else {
+                        *destination = downloads_dir.join("madar-file");
+                    }
+                }
+                true
+            }
+            DownloadEvent::Finished {
+                url: _,
+                path: Some(path),
+                success: true,
+            } => {
+                let _ = app_for_dl
+                    .opener()
+                    .open_path(path.to_string_lossy().as_ref(), None::<&str>);
+                true
+            }
+            _ => true,
+        })
+        .build();
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -784,6 +932,19 @@ pub fn run() {
             splash_ready: AtomicBool::new(false),
             handed_off: AtomicBool::new(false),
             load_seq: AtomicUsize::new(0),
+            restore_maximized: AtomicBool::new(false),
+        })
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                match event {
+                    WindowEvent::Resized(_)
+                    | WindowEvent::Moved(_)
+                    | WindowEvent::CloseRequested { .. } => {
+                        save_window_state(window);
+                    }
+                    _ => {}
+                }
+            }
         })
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -810,12 +971,32 @@ pub fn run() {
                 .center()
                 .build()?;
 
-            let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(start_url))
-                .title("Madar")
-                .inner_size(1280.0, 820.0)
-                .min_inner_size(375.0, 600.0)
-                .visible(false)
-                .center()
+            let saved_state = load_window_state(app.handle());
+            if let Some(ref st) = saved_state {
+                app.state::<SplashState>()
+                    .restore_maximized
+                    .store(st.maximized, Ordering::SeqCst);
+            }
+
+            let mut main_builder =
+                WebviewWindowBuilder::new(app, "main", WebviewUrl::External(start_url))
+                    .title("Madar")
+                    .min_inner_size(375.0, 600.0)
+                    .visible(false);
+
+            if let Some(st) = saved_state {
+                main_builder = main_builder
+                    .inner_size(st.width as f64, st.height as f64);
+                if let (Some(x), Some(y)) = (st.x, st.y) {
+                    main_builder = main_builder.position(x as f64, y as f64);
+                } else {
+                    main_builder = main_builder.center();
+                }
+            } else {
+                main_builder = main_builder.inner_size(1280.0, 820.0).center();
+            }
+
+            let builder = main_builder
                 .on_page_load(move |_window, payload| {
                     let state = app_handle_load.state::<SplashState>();
                     match payload.event() {
@@ -846,20 +1027,23 @@ pub fn run() {
                 .on_navigation(move |url| {
                     if is_internal_url(url) {
                         true
+                    } else if matches!(url.scheme(), "http" | "https") {
+                        open_child_window(&app_handle, url.clone());
+                        false
                     } else {
                         let _ = app_handle.opener().open_url(url.as_str(), None::<&str>);
                         false
                     }
                 })
                 .on_new_window(move |url, _features| {
-                    if is_internal_url(&url) {
-                        tauri::webview::NewWindowResponse::Allow
+                    if matches!(url.scheme(), "http" | "https") {
+                        open_child_window(&app_handle_new_win, url);
                     } else {
                         let _ = app_handle_new_win
                             .opener()
                             .open_url(url.as_str(), None::<&str>);
-                        tauri::webview::NewWindowResponse::Deny
                     }
+                    tauri::webview::NewWindowResponse::Deny
                 })
                 .on_download(move |_webview, event| {
                     match event {

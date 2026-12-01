@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AnimatePresence, motion } from "motion/react";
+import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { RefreshCw, WifiOff, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -7,7 +7,8 @@ import { Card, CardContent, CardFooter, CardHeader } from "@/components/ui/card"
 import { Separator } from "@/components/ui/separator";
 
 const TARGET_URL = "https://erpplan.xyz/home";
-const MIN_SPLASH_MS = 800;
+const MIN_SPLASH_MS = 900;
+const EASE_OUT = [0.23, 1, 0.32, 1] as const;
 const LOGO_PATH =
   "M 160.0 378.9 A 156 156 0 0 1 256.0 100.0 C 280.0 100.0 320.0 160.0 320.0 256.0 A 64 64 0 0 1 192.0 256.0 C 192.0 160.0 412.0 100.0 412.0 256.0 A 156 156 0 0 1 352.0 378.9";
 
@@ -24,22 +25,30 @@ declare global {
 function MadarLogoSvg({
   size,
   animated = false,
+  reducedMotion = false,
 }: {
   size: number;
   animated?: boolean;
+  reducedMotion?: boolean;
 }) {
   return (
-    <svg width={size} height={size} viewBox="0 0 512 512" fill="none">
-      {animated ? (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 512 512"
+      fill="none"
+      shapeRendering="geometricPrecision"
+    >
+      {animated && !reducedMotion ? (
         <motion.path
           d={LOGO_PATH}
           stroke="#0B2D26"
           strokeWidth="48"
           strokeLinecap="round"
           strokeLinejoin="round"
-          initial={{ pathLength: 0, opacity: 0.3 }}
+          initial={{ pathLength: 0, opacity: 0 }}
           animate={{ pathLength: 1, opacity: 1 }}
-          transition={{ duration: 0.55, ease: [0.22, 1, 0.36, 1] }}
+          transition={{ duration: 0.5, ease: EASE_OUT }}
         />
       ) : (
         <path
@@ -85,6 +94,7 @@ async function checkServerReachable(): Promise<boolean> {
 export function App() {
   const [status, setStatus] = useState<"splash" | "offline">("splash");
   const [isRetrying, setIsRetrying] = useState(false);
+  const shouldReduceMotion = Boolean(useReducedMotion());
   const inFlightRef = useRef(false);
   const timerRef = useRef<number | null>(null);
   const mountTimeRef = useRef<number>(Date.now());
@@ -144,32 +154,37 @@ export function App() {
         {status === "splash" ? (
           <motion.div
             key="splash"
-            initial={{ opacity: 0, scale: 0.92 }}
-            animate={{ opacity: 1, scale: 1 }}
-            exit={{ opacity: 0, scale: 0.96 }}
-            transition={{ duration: 0.3, ease: [0.22, 1, 0.36, 1] }}
+            initial={shouldReduceMotion ? { opacity: 0 } : { opacity: 0, scale: 0.94 }}
+            animate={shouldReduceMotion ? { opacity: 1 } : { opacity: 1, scale: 1 }}
+            exit={shouldReduceMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96 }}
+            transition={
+              shouldReduceMotion
+                ? { duration: 0.2, ease: EASE_OUT }
+                : { type: "spring", duration: 0.45, bounce: 0.15 }
+            }
             className="flex flex-col items-center gap-4 select-none"
-            aria-label="Loading Madar"
+            aria-label="Loading Madar Erp"
           >
             <div className="w-24 h-24 rounded-[24px] bg-card border border-border shadow-[0_14px_34px_-12px_rgba(11,45,38,0.16)] flex items-center justify-center">
-              <MadarLogoSvg size={58} animated />
+              <MadarLogoSvg size={58} animated reducedMotion={shouldReduceMotion} />
             </div>
+
             <motion.span
-              initial={{ opacity: 0, y: 6 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ delay: 0.18, duration: 0.28, ease: "easeOut" }}
+              initial={shouldReduceMotion ? { opacity: 0 } : { opacity: 0, y: 6 }}
+              animate={shouldReduceMotion ? { opacity: 1 } : { opacity: 1, y: 0 }}
+              transition={{ delay: 0.06, duration: 0.24, ease: EASE_OUT }}
               className="text-base font-semibold tracking-tight text-foreground"
             >
-              Madar
+              Madar Erp
             </motion.span>
           </motion.div>
         ) : (
           <motion.div
             key="offline"
-            initial={{ opacity: 0, y: 10 }}
-            animate={{ opacity: 1, y: 0 }}
+            initial={shouldReduceMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96, y: 8 }}
+            animate={shouldReduceMotion ? { opacity: 1 } : { opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0 }}
-            transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
+            transition={{ duration: 0.24, ease: EASE_OUT }}
             className="w-full max-w-[420px]"
           >
             <Card className="relative p-6 sm:p-8 items-center text-center shadow-[0_8px_30px_-12px_rgba(11,45,38,0.12)]">
@@ -177,7 +192,7 @@ export function App() {
                 type="button"
                 aria-label="Close"
                 onClick={() => void closeSplashWindow()}
-                className="absolute top-3 right-3 w-8 h-8 rounded-md flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-muted transition-colors cursor-pointer"
+                className="absolute top-3 right-3 w-8 h-8 rounded-md flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-muted transition-[background-color,color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
