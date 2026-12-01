@@ -6,6 +6,26 @@ use url::Url;
 const APP_URL: &str = "https://erpplan.xyz/home";
 const ALLOWED_HOST: &str = "erpplan.xyz";
 
+#[tauri::command]
+async fn check_connection() -> bool {
+    tauri::async_runtime::spawn_blocking(|| {
+        use std::net::{TcpStream, ToSocketAddrs};
+        use std::time::Duration;
+
+        let Ok(addrs) = "erpplan.xyz:443".to_socket_addrs() else {
+            return false;
+        };
+        for addr in addrs {
+            if TcpStream::connect_timeout(&addr, Duration::from_secs(4)).is_ok() {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false)
+}
+
 fn is_internal_url(url: &Url) -> bool {
     match url.scheme() {
         "http" | "https" => url
@@ -606,6 +626,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .invoke_handler(tauri::generate_handler![check_connection])
         .setup(|app| {
             let update_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -613,12 +634,12 @@ pub fn run() {
                     eprintln!("[Madar Updater] Update check failed: {err}");
                 }
             });
-            let start_url: Url = APP_URL.parse().expect("valid start URL");
+            let _start_url: Url = APP_URL.parse().expect("valid start URL");
             let app_handle = app.handle().clone();
             let app_handle_new_win = app.handle().clone();
             let app_handle_dl = app.handle().clone();
 
-            let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(start_url))
+            let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title("Madar")
                 .inner_size(1280.0, 820.0)
                 .min_inner_size(375.0, 600.0)
