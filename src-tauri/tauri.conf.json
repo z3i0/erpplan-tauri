@@ -14,6 +14,7 @@
   },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "targets": "all",
     "icon": [
       "icons/32x32.png",
@@ -34,6 +35,14 @@
       "deb": {
         "depends": []
       }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IERGQzhGNDU0MDU5N0U0OEMKUldTTTVKY0ZWUFRJM3hlN0FoRWIveGh0VXV6aFUwREFmd2FqNGh2T0pGWjhobDFNV1BMcEVWK0oK",
+      "endpoints": [
+        "https://github.com/z3i0/erpplan-tauri/releases/latest/download/latest.json"
+      ]
     }
   }
 }

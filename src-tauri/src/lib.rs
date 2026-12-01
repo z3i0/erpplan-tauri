@@ -1,5 +1,6 @@
 use tauri::{webview::DownloadEvent, Manager, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_opener::OpenerExt;
+use tauri_plugin_updater::UpdaterExt;
 use url::Url;
 
 const APP_URL: &str = "https://erpplan.xyz/home";
@@ -590,11 +591,28 @@ mod linux_print {
 "#;
 }
 
+async fn check_for_updates(app: tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(update) = app.updater()?.check().await? else {
+        return Ok(());
+    };
+
+    eprintln!("[Madar Updater] Installing update v{}...", update.version);
+    update.download_and_install(|_, _| {}, || {}).await?;
+    app.restart();
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
+            let update_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(err) = check_for_updates(update_handle).await {
+                    eprintln!("[Madar Updater] Update check failed: {err}");
+                }
+            });
             let start_url: Url = APP_URL.parse().expect("valid start URL");
             let app_handle = app.handle().clone();
             let app_handle_new_win = app.handle().clone();
