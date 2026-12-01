@@ -667,7 +667,100 @@ mod linux_print {
 "#;
 }
 
+#[cfg(target_os = "linux")]
+fn parse_semver_tuple(v: &str) -> Option<(u64, u64, u64)> {
+    let clean = v.trim().trim_start_matches('v');
+    let mut parts = clean.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch_raw = parts.next().unwrap_or("0").split('-').next().unwrap_or("0");
+    let patch = patch_raw.parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+#[cfg(target_os = "linux")]
+async fn check_for_deb_updates(app: tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>> {
+    const LATEST_JSON_URL: &str =
+        "https://github.com/z3i0/erpplan-tauri/releases/latest/download/latest.json";
+
+    let client = reqwest::Client::builder()
+        .user_agent("Madar-Updater")
+        .timeout(Duration::from_secs(15))
+        .build()?;
+
+    let json: serde_json::Value = client
+        .get(LATEST_JSON_URL)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+
+    let remote_ver = json["version"]
+        .as_str()
+        .ok_or("Missing version in latest.json")?;
+    let current_ver = app.package_info().version.to_string();
+
+    let Some(remote_tuple) = parse_semver_tuple(remote_ver) else {
+        return Ok(());
+    };
+    let Some(current_tuple) = parse_semver_tuple(&current_ver) else {
+        return Ok(());
+    };
+    if remote_tuple <= current_tuple {
+        return Ok(());
+    }
+
+    let deb_url = json["platforms"]["linux-x86_64-deb"]["url"]
+        .as_str()
+        .ok_or("Missing linux-x86_64-deb URL in latest.json")?;
+    if !deb_url.starts_with("https://github.com/z3i0/erpplan-tauri/") {
+        return Err("Unexpected .deb download URL".into());
+    }
+
+    eprintln!("[Madar Updater] Downloading .deb update v{remote_ver}...");
+    let deb_bytes = client
+        .get(deb_url)
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+
+    let safe_ver: String = remote_ver
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.')
+        .collect();
+    let tmp_deb = std::env::temp_dir().join(format!("madar-update-{safe_ver}.deb"));
+    std::fs::write(&tmp_deb, &deb_bytes)?;
+
+    let tmp_deb_for_cmd = tmp_deb.clone();
+    let status = tauri::async_runtime::spawn_blocking(move || {
+        std::process::Command::new("pkexec")
+            .args(["apt-get", "install", "-y", "--allow-downgrades"])
+            .arg(&tmp_deb_for_cmd)
+            .status()
+    })
+    .await??;
+
+    let _ = std::fs::remove_file(&tmp_deb);
+
+    if status.success() {
+        app.restart();
+    } else {
+        return Err(format!("pkexec apt-get install exited with {status}").into());
+    }
+}
+
 async fn check_for_updates(app: tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("APPIMAGE").is_none() {
+        if !cfg!(debug_assertions) {
+            return check_for_deb_updates(app).await;
+        }
+        return Ok(());
+    }
+
     let Some(update) = app.updater()?.check().await? else {
         return Ok(());
     };
