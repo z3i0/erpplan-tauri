@@ -239,14 +239,19 @@ export function App() {
                 <Separator />
                 <Button
                   type="button"
-                  className="w-full"
+                  variant="glow"
+                  className="w-full justify-between px-3"
                   disabled={isRetrying}
                   onClick={() => void attemptConnect(true)}
                 >
-                  <RefreshCw
-                    className={isRetrying ? "w-4 h-4 animate-spin" : "w-4 h-4"}
-                  />
-                  <span>{isRetrying ? "Checking..." : "Try again"}</span>
+                  <span className="flex-1 text-center font-medium">
+                    {isRetrying ? "Checking..." : "Try again"}
+                  </span>
+                  <span className="w-[29px] h-[29px] rounded-[6px] bg-primary-foreground text-primary inline-flex items-center justify-center shrink-0">
+                    <RefreshCw
+                      className={isRetrying ? "w-4 h-4 animate-spin" : "w-4 h-4"}
+                    />
+                  </span>
                 </Button>
                 <p className="text-xs text-muted-foreground">
                   Will automatically reconnect once you are back online.

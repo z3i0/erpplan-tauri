@@ -862,6 +862,20 @@ async fn check_for_updates(app: tauri::AppHandle) -> Result<(), Box<dyn std::err
     app.restart();
 }
 
+fn format_window_title(page_title: &str) -> String {
+    let trimmed = page_title.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("madar")
+        || trimmed.eq_ignore_ascii_case("madar erp")
+    {
+        "Madar".to_string()
+    } else if trimmed.contains("Madar") {
+        trimmed.to_string()
+    } else {
+        format!("Madar — {trimmed}")
+    }
+}
+
 fn open_child_window(app: &tauri::AppHandle, url: Url) {
     let seq = CHILD_WINDOW_SEQ.fetch_add(1, Ordering::SeqCst);
     let label = format!("madar-win-{seq}");
@@ -879,6 +893,9 @@ fn open_child_window(app: &tauri::AppHandle, url: Url) {
     let builder = builder.initialization_script(linux_print::build_init_script());
 
     let _ = builder
+        .on_document_title_changed(|window, title| {
+            let _ = window.set_title(&format_window_title(&title));
+        })
         .on_navigation(move |nav_url| {
             if is_internal_url(nav_url) {
                 true
@@ -927,6 +944,11 @@ fn open_child_window(app: &tauri::AppHandle, url: Url) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Ok(url) = APP_URL.parse::<Url>() {
+                open_child_window(app, url);
+            }
+        }))
         .manage(SplashState {
             main_loaded: AtomicBool::new(false),
             splash_ready: AtomicBool::new(false),
@@ -997,6 +1019,9 @@ pub fn run() {
             }
 
             let builder = main_builder
+                .on_document_title_changed(|window, title| {
+                    let _ = window.set_title(&format_window_title(&title));
+                })
                 .on_page_load(move |_window, payload| {
                     let state = app_handle_load.state::<SplashState>();
                     match payload.event() {
