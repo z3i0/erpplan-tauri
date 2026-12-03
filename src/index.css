@@ -47,3 +47,41 @@
     -webkit-font-smoothing: antialiased;
   }
 }
+
+@keyframes madar-enter {
+  from {
+    opacity: 0;
+    transform: scale(0.95) translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes madar-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.madar-enter {
+  will-change: transform, opacity;
+  animation: madar-enter 260ms var(--ease-out) both;
+}
+
+.madar-enter-delayed {
+  will-change: transform, opacity;
+  animation: madar-enter 240ms var(--ease-out) 60ms both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .madar-enter,
+  .madar-enter-delayed {
+    animation-name: madar-fade;
+    will-change: opacity;
+  }
+}

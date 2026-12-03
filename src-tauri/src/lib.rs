@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tauri::{
-    webview::{DownloadEvent, PageLoadEvent},
-    Manager, PhysicalSize, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+    webview::{DownloadEvent, NewWindowFeatures, PageLoadEvent},
+    Manager, PhysicalSize, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::UpdaterExt;
@@ -876,31 +876,173 @@ fn format_window_title(page_title: &str) -> String {
     }
 }
 
-fn spawn_child_window(app: &tauri::AppHandle, url: Url) {
-    let app_for_thread = app.clone();
-    let app_for_ui = app.clone();
-    let _ = app_for_thread.run_on_main_thread(move || {
-        open_child_window(&app_for_ui, url);
+#[cfg(target_os = "linux")]
+const LINUX_NEW_WINDOW_JS: &str = r#"
+(function () {
+  if (window.__madarNewWinInstalled) return;
+  window.__madarNewWinInstalled = true;
+
+  function openInNewMadarWindow(rawUrl) {
+    if (!rawUrl) return false;
+    var trimmed = String(rawUrl).trim();
+    if (!trimmed || trimmed === '#' || trimmed.indexOf('javascript:') === 0) return false;
+    try {
+      var abs = new URL(trimmed, window.location.href).href;
+      if (abs.indexOf('http://') === 0 || abs.indexOf('https://') === 0) {
+        var h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.madar_new_window;
+        if (h) {
+          h.postMessage(abs);
+          return true;
+        }
+      }
+    } catch (e) {}
+    return false;
+  }
+
+  document.addEventListener('click', function (e) {
+    var el = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+    if (!el) return;
+    var target = (el.getAttribute('target') || '').toLowerCase();
+    if (target === '_blank' || e.ctrlKey || e.metaKey || e.shiftKey) {
+      if (openInNewMadarWindow(el.getAttribute('href'))) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    }
+  }, true);
+
+  document.addEventListener('auxclick', function (e) {
+    if (e.button !== 1) return;
+    var el = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+    if (!el) return;
+    if (openInNewMadarWindow(el.getAttribute('href'))) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, true);
+
+  var origOpen = window.open;
+  window.open = function (url) {
+    if (url && openInNewMadarWindow(url)) {
+      return null;
+    }
+    return origOpen ? origOpen.apply(window, arguments) : null;
+  };
+})();
+"#;
+
+#[cfg(target_os = "linux")]
+fn attach_linux_webview_handlers(win: &WebviewWindow, app: &tauri::AppHandle) {
+    let app_for_policy = app.clone();
+    let app_for_msg = app.clone();
+    let _ = win.with_webview(move |platform_webview| {
+        use webkit2gtk::gio::prelude::Cast;
+        use webkit2gtk::{
+            NavigationPolicyDecision, NavigationPolicyDecisionExt, PolicyDecisionExt,
+            PolicyDecisionType, SettingsExt, URIRequestExt, UserContentManagerExt, WebViewExt,
+        };
+
+        let wv = platform_webview.inner();
+        if let Some(settings) = wv.settings() {
+            settings.set_javascript_can_open_windows_automatically(true);
+        }
+
+        if let Some(ucm) = wv.user_content_manager() {
+            let app_msg = app_for_msg.clone();
+            ucm.register_script_message_handler("madar_new_window");
+            ucm.connect_script_message_received(Some("madar_new_window"), move |_ucm, res| {
+                if let Some(val) = res.js_value() {
+                    let raw = val.to_string();
+                    if let Ok(url) = raw.parse::<Url>() {
+                        if matches!(url.scheme(), "http" | "https") {
+                            let app_clone = app_msg.clone();
+                            let _ = app_msg.run_on_main_thread(move || {
+                                if let Err(err) = build_child_window(&app_clone, url, None) {
+                                    eprintln!("[Madar] Failed to open new window: {err}");
+                                }
+                            });
+                        }
+                    }
+                }
+            });
+        }
+
+        wv.connect_decide_policy(move |_wv, decision, decision_type| {
+            if decision_type != PolicyDecisionType::NewWindowAction {
+                return false;
+            }
+            let Some(nav_decision) = decision.dynamic_cast_ref::<NavigationPolicyDecision>() else {
+                return false;
+            };
+            let Some(action) = nav_decision.navigation_action() else {
+                return false;
+            };
+            let Some(req) = action.request() else {
+                return false;
+            };
+            let Some(uri) = req.uri() else {
+                return false;
+            };
+            let Ok(url) = uri.as_str().parse::<Url>() else {
+                return false;
+            };
+            if url.as_str() == "about:blank" {
+                return false;
+            }
+
+            decision.ignore();
+            if matches!(url.scheme(), "http" | "https") {
+                let app_clone = app_for_policy.clone();
+                let _ = app_for_policy.run_on_main_thread(move || {
+                    if let Err(err) = build_child_window(&app_clone, url, None) {
+                        eprintln!("[Madar] Failed to open new window: {err}");
+                    }
+                });
+            } else {
+                let _ = app_for_policy.opener().open_url(url.as_str(), None::<&str>);
+            }
+            true
+        });
     });
 }
 
-fn open_child_window(app: &tauri::AppHandle, url: Url) {
+fn build_child_window(
+    app: &tauri::AppHandle,
+    url: Url,
+    features: Option<NewWindowFeatures>,
+) -> tauri::Result<WebviewWindow> {
     let seq = CHILD_WINDOW_SEQ.fetch_add(1, Ordering::SeqCst);
     let label = format!("madar-win-{seq}");
     let app_for_nav = app.clone();
     let app_for_new = app.clone();
     let app_for_dl = app.clone();
 
-    let builder = WebviewWindowBuilder::new(app, label, WebviewUrl::External(url))
+    let is_popup = features.is_some();
+    let target_url = if is_popup {
+        "about:blank".parse::<Url>().unwrap_or(url)
+    } else {
+        url
+    };
+
+    let mut builder = WebviewWindowBuilder::new(app, label, WebviewUrl::External(target_url))
         .title("Madar")
         .inner_size(1100.0, 760.0)
-        .min_inner_size(375.0, 600.0)
-        .center();
+        .min_inner_size(375.0, 600.0);
+
+    if let Some(f) = features {
+        builder = builder.window_features(f);
+    } else {
+        builder = builder.center();
+    }
 
     #[cfg(target_os = "linux")]
-    let builder = builder.initialization_script(linux_print::build_init_script());
+    let builder = builder.initialization_script(&format!(
+        "{}\n{}",
+        linux_print::build_init_script(),
+        LINUX_NEW_WINDOW_JS
+    ));
 
-    let _ = builder
+    let win = builder
         .on_document_title_changed(|window, title| {
             let _ = window.set_title(&format_window_title(&title));
         })
@@ -908,19 +1050,30 @@ fn open_child_window(app: &tauri::AppHandle, url: Url) {
             if is_internal_url(nav_url) {
                 true
             } else if matches!(nav_url.scheme(), "http" | "https") {
-                spawn_child_window(&app_for_nav, nav_url.clone());
+                let app_clone = app_for_nav.clone();
+                let url_clone = nav_url.clone();
+                let _ = app_for_nav.run_on_main_thread(move || {
+                    if let Err(err) = build_child_window(&app_clone, url_clone, None) {
+                        eprintln!("[Madar] Failed to open child window: {err}");
+                    }
+                });
                 false
             } else {
                 let _ = app_for_nav.opener().open_url(nav_url.as_str(), None::<&str>);
                 false
             }
         })
-        .on_new_window(move |new_url, _features| {
+        .on_new_window(move |new_url, _new_features| {
             if new_url.as_str() == "about:blank" {
                 return tauri::webview::NewWindowResponse::Allow;
             }
             if matches!(new_url.scheme(), "http" | "https") {
-                spawn_child_window(&app_for_new, new_url);
+                let app_clone = app_for_new.clone();
+                let _ = app_for_new.run_on_main_thread(move || {
+                    if let Err(err) = build_child_window(&app_clone, new_url, None) {
+                        eprintln!("[Madar] Failed to open child window: {err}");
+                    }
+                });
             } else {
                 let _ = app_for_new.opener().open_url(new_url.as_str(), None::<&str>);
             }
@@ -949,7 +1102,15 @@ fn open_child_window(app: &tauri::AppHandle, url: Url) {
             }
             _ => true,
         })
-        .build();
+        .build()?;
+
+    #[cfg(target_os = "linux")]
+    attach_linux_webview_handlers(&win, app);
+
+    let _ = win.show();
+    let _ = win.set_focus();
+
+    Ok(win)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -957,7 +1118,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Ok(url) = APP_URL.parse::<Url>() {
-                open_child_window(app, url);
+                let _ = build_child_window(app, url, None);
             }
         }))
         .manage(SplashState {
@@ -1044,7 +1205,7 @@ pub fn run() {
                             let seq = state.load_seq.fetch_add(1, Ordering::SeqCst) + 1;
                             let app_for_settle = app_handle_load.clone();
                             tauri::async_runtime::spawn_blocking(move || {
-                                std::thread::sleep(Duration::from_millis(700));
+                                std::thread::sleep(Duration::from_millis(150));
                                 let s = app_for_settle.state::<SplashState>();
                                 if s.load_seq.load(Ordering::SeqCst) == seq {
                                     s.main_loaded.store(true, Ordering::SeqCst);
@@ -1056,7 +1217,11 @@ pub fn run() {
                 });
 
             #[cfg(target_os = "linux")]
-            let builder = builder.initialization_script(linux_print::build_init_script());
+            let builder = builder.initialization_script(&format!(
+                "{}\n{}",
+                linux_print::build_init_script(),
+                LINUX_NEW_WINDOW_JS
+            ));
 
             #[allow(unused_variables)]
             let main_window = builder
@@ -1064,7 +1229,13 @@ pub fn run() {
                     if is_internal_url(url) {
                         true
                     } else if matches!(url.scheme(), "http" | "https") {
-                        spawn_child_window(&app_handle, url.clone());
+                        let app_clone = app_handle.clone();
+                        let url_clone = url.clone();
+                        let _ = app_handle.run_on_main_thread(move || {
+                            if let Err(err) = build_child_window(&app_clone, url_clone, None) {
+                                eprintln!("[Madar] Failed to open child window: {err}");
+                            }
+                        });
                         false
                     } else {
                         let _ = app_handle.opener().open_url(url.as_str(), None::<&str>);
@@ -1076,7 +1247,12 @@ pub fn run() {
                         return tauri::webview::NewWindowResponse::Allow;
                     }
                     if matches!(url.scheme(), "http" | "https") {
-                        spawn_child_window(&app_handle_new_win, url);
+                        let app_clone = app_handle_new_win.clone();
+                        let _ = app_handle_new_win.run_on_main_thread(move || {
+                            if let Err(err) = build_child_window(&app_clone, url, None) {
+                                eprintln!("[Madar] Failed to open child window: {err}");
+                            }
+                        });
                     } else {
                         let _ = app_handle_new_win
                             .opener()
@@ -1113,6 +1289,7 @@ pub fn run() {
 
             #[cfg(target_os = "linux")]
             {
+                attach_linux_webview_handlers(&main_window, app.handle());
                 let app_handle_print = app.handle().clone();
                 let _ = main_window.with_webview(move |platform_webview| {
                     use webkit2gtk::{UserContentManagerExt, WebViewExt};
