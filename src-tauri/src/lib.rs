@@ -876,6 +876,14 @@ fn format_window_title(page_title: &str) -> String {
     }
 }
 
+fn spawn_child_window(app: &tauri::AppHandle, url: Url) {
+    let app_for_thread = app.clone();
+    let app_for_ui = app.clone();
+    let _ = app_for_thread.run_on_main_thread(move || {
+        open_child_window(&app_for_ui, url);
+    });
+}
+
 fn open_child_window(app: &tauri::AppHandle, url: Url) {
     let seq = CHILD_WINDOW_SEQ.fetch_add(1, Ordering::SeqCst);
     let label = format!("madar-win-{seq}");
@@ -900,7 +908,7 @@ fn open_child_window(app: &tauri::AppHandle, url: Url) {
             if is_internal_url(nav_url) {
                 true
             } else if matches!(nav_url.scheme(), "http" | "https") {
-                open_child_window(&app_for_nav, nav_url.clone());
+                spawn_child_window(&app_for_nav, nav_url.clone());
                 false
             } else {
                 let _ = app_for_nav.opener().open_url(nav_url.as_str(), None::<&str>);
@@ -908,8 +916,11 @@ fn open_child_window(app: &tauri::AppHandle, url: Url) {
             }
         })
         .on_new_window(move |new_url, _features| {
+            if new_url.as_str() == "about:blank" {
+                return tauri::webview::NewWindowResponse::Allow;
+            }
             if matches!(new_url.scheme(), "http" | "https") {
-                open_child_window(&app_for_new, new_url);
+                spawn_child_window(&app_for_new, new_url);
             } else {
                 let _ = app_for_new.opener().open_url(new_url.as_str(), None::<&str>);
             }
@@ -1053,7 +1064,7 @@ pub fn run() {
                     if is_internal_url(url) {
                         true
                     } else if matches!(url.scheme(), "http" | "https") {
-                        open_child_window(&app_handle, url.clone());
+                        spawn_child_window(&app_handle, url.clone());
                         false
                     } else {
                         let _ = app_handle.opener().open_url(url.as_str(), None::<&str>);
@@ -1061,8 +1072,11 @@ pub fn run() {
                     }
                 })
                 .on_new_window(move |url, _features| {
+                    if url.as_str() == "about:blank" {
+                        return tauri::webview::NewWindowResponse::Allow;
+                    }
                     if matches!(url.scheme(), "http" | "https") {
-                        open_child_window(&app_handle_new_win, url);
+                        spawn_child_window(&app_handle_new_win, url);
                     } else {
                         let _ = app_handle_new_win
                             .opener()
