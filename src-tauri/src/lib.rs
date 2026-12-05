@@ -945,6 +945,10 @@ fn attach_linux_webview_handlers(win: &WebviewWindow, app: &tauri::AppHandle) {
         let wv = platform_webview.inner();
         if let Some(settings) = wv.settings() {
             settings.set_javascript_can_open_windows_automatically(true);
+            settings.set_enable_page_cache(false);
+            settings.set_enable_developer_extras(false);
+            settings.set_enable_offline_web_application_cache(false);
+
         }
 
         if let Some(ucm) = wv.user_content_manager() {
@@ -1006,6 +1010,30 @@ fn attach_linux_webview_handlers(win: &WebviewWindow, app: &tauri::AppHandle) {
     });
 }
 
+/// Opens a child window. On Windows/macOS the build must not run inside the
+/// event-loop callback (it deadlocks), so it is done from a worker thread.
+fn spawn_child_window(app: &tauri::AppHandle, url: Url) {
+    let app_clone = app.clone();
+    #[cfg(target_os = "linux")]
+    {
+        let app_main = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Err(err) = build_child_window(&app_main, url, None) {
+                eprintln!("[Madar] Failed to open child window: {err}");
+            }
+        });
+        let _ = app_clone;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::thread::spawn(move || {
+            if let Err(err) = build_child_window(&app_clone, url, None) {
+                eprintln!("[Madar] Failed to open child window: {err}");
+            }
+        });
+    }
+}
+
 fn build_child_window(
     app: &tauri::AppHandle,
     url: Url,
@@ -1052,11 +1080,7 @@ fn build_child_window(
             } else if matches!(nav_url.scheme(), "http" | "https") {
                 let app_clone = app_for_nav.clone();
                 let url_clone = nav_url.clone();
-                let _ = app_for_nav.run_on_main_thread(move || {
-                    if let Err(err) = build_child_window(&app_clone, url_clone, None) {
-                        eprintln!("[Madar] Failed to open child window: {err}");
-                    }
-                });
+                spawn_child_window(&app_clone, url_clone);
                 false
             } else {
                 let _ = app_for_nav.opener().open_url(nav_url.as_str(), None::<&str>);
@@ -1069,11 +1093,7 @@ fn build_child_window(
             }
             if matches!(new_url.scheme(), "http" | "https") {
                 let app_clone = app_for_new.clone();
-                let _ = app_for_new.run_on_main_thread(move || {
-                    if let Err(err) = build_child_window(&app_clone, new_url, None) {
-                        eprintln!("[Madar] Failed to open child window: {err}");
-                    }
-                });
+                spawn_child_window(&app_clone, new_url);
             } else {
                 let _ = app_for_new.opener().open_url(new_url.as_str(), None::<&str>);
             }
@@ -1231,11 +1251,7 @@ pub fn run() {
                     } else if matches!(url.scheme(), "http" | "https") {
                         let app_clone = app_handle.clone();
                         let url_clone = url.clone();
-                        let _ = app_handle.run_on_main_thread(move || {
-                            if let Err(err) = build_child_window(&app_clone, url_clone, None) {
-                                eprintln!("[Madar] Failed to open child window: {err}");
-                            }
-                        });
+                        spawn_child_window(&app_clone, url_clone);
                         false
                     } else {
                         let _ = app_handle.opener().open_url(url.as_str(), None::<&str>);
@@ -1248,11 +1264,7 @@ pub fn run() {
                     }
                     if matches!(url.scheme(), "http" | "https") {
                         let app_clone = app_handle_new_win.clone();
-                        let _ = app_handle_new_win.run_on_main_thread(move || {
-                            if let Err(err) = build_child_window(&app_clone, url, None) {
-                                eprintln!("[Madar] Failed to open child window: {err}");
-                            }
-                        });
+                        spawn_child_window(&app_clone, url);
                     } else {
                         let _ = app_handle_new_win
                             .opener()
@@ -1289,6 +1301,16 @@ pub fn run() {
 
             #[cfg(target_os = "linux")]
             {
+                // Show minimize / maximize / close buttons even when the desktop
+                // environment's default layout only shows "close".
+                use gtk::prelude::GtkSettingsExt as _;
+                if let Some(gtk_settings) = gtk::Settings::default() {
+                    gtk_settings.set_gtk_decoration_layout(Some(":minimize,maximize,close"));
+                }
+                let _ = main_window.set_minimizable(true);
+                let _ = main_window.set_maximizable(true);
+                let _ = main_window.set_resizable(true);
+                let _ = main_window.set_resizable(true);
                 attach_linux_webview_handlers(&main_window, app.handle());
                 let app_handle_print = app.handle().clone();
                 let _ = main_window.with_webview(move |platform_webview| {

@@ -948,8 +948,9 @@ dependencies = [
 
 [[package]]
 name = "erpplan"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
+ "gtk",
  "reqwest",
  "serde",
  "serde_json",
