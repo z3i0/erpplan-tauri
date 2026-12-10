@@ -3,8 +3,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tauri::{
-    webview::{DownloadEvent, NewWindowFeatures, PageLoadEvent},
-    Manager, PhysicalSize, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+    webview::{DownloadEvent, PageLoadEvent, WebviewBuilder},
+    window::WindowBuilder,
+    LogicalPosition, LogicalSize, Manager, PhysicalPosition, PhysicalSize, Webview, WebviewUrl,
+    WebviewWindowBuilder, Window, WindowEvent,
 };
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::UpdaterExt;
@@ -12,7 +14,61 @@ use url::Url;
 
 const APP_URL: &str = "https://erpplan.xyz/home";
 const ALLOWED_HOST: &str = "erpplan.xyz";
+const TITLEBAR_HEIGHT: f64 = 40.0;
 static CHILD_WINDOW_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+fn titlebar_label(window_label: &str) -> String {
+    format!("{window_label}-titlebar")
+}
+
+fn content_label(window_label: &str) -> String {
+    format!("{window_label}-content")
+}
+
+fn layout_window_webviews(window: &Window) {
+    let label = window.label();
+    if label == "splash" {
+        return;
+    }
+    let Ok(size) = window.inner_size() else {
+        return;
+    };
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let bar_h_phys = ((TITLEBAR_HEIGHT * scale).round() as u32).min(size.height);
+    let content_h_phys = size.height.saturating_sub(bar_h_phys);
+
+    if let Some(tb) = window.app_handle().get_webview(&titlebar_label(label)) {
+        let _ = tb.set_position(PhysicalPosition::new(0, 0));
+        let _ = tb.set_size(PhysicalSize::new(size.width, bar_h_phys));
+        let maximized = window.is_maximized().unwrap_or(false);
+        let flag = if maximized { "true" } else { "false" };
+        let _ = tb.eval(&format!(
+            "window.__madarSetMaximized && window.__madarSetMaximized({flag});"
+        ));
+    }
+    if let Some(content) = window.app_handle().get_webview(&content_label(label)) {
+        let _ = content.set_position(PhysicalPosition::new(0, bar_h_phys as i32));
+        let _ = content.set_size(PhysicalSize::new(size.width, content_h_phys));
+    }
+}
+
+fn push_title_to_titlebar(app: &tauri::AppHandle, window_label: &str, title: &str) {
+    if let Some(tb) = app.get_webview(&titlebar_label(window_label)) {
+        let serialized = serde_json::to_string(title).unwrap_or_else(|_| "\"Madar\"".to_string());
+        let _ = tb.eval(&format!(
+            "window.__madarSetTitle && window.__madarSetTitle({serialized});"
+        ));
+    }
+}
+
+fn push_loading_to_titlebar(app: &tauri::AppHandle, window_label: &str, loading: bool) {
+    if let Some(tb) = app.get_webview(&titlebar_label(window_label)) {
+        let flag = if loading { "true" } else { "false" };
+        let _ = tb.eval(&format!(
+            "window.__madarSetLoading && window.__madarSetLoading({flag});"
+        ));
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SavedWindowState {
@@ -109,11 +165,12 @@ fn try_handoff_to_main(app: &tauri::AppHandle) {
     if state.handed_off.swap(true, Ordering::SeqCst) {
         return;
     }
-    if let Some(main_win) = app.get_webview_window("main") {
+    if let Some(main_win) = app.get_window("main") {
         let _ = main_win.show();
         if state.restore_maximized.load(Ordering::SeqCst) {
             let _ = main_win.maximize();
         }
+        layout_window_webviews(&main_win);
         let _ = main_win.set_focus();
     }
     let app_clone = app.clone();
@@ -133,14 +190,68 @@ fn close_splash(app: tauri::AppHandle) {
 }
 
 #[tauri::command]
+fn titlebar_get_title(webview: Webview) -> String {
+    webview
+        .window()
+        .title()
+        .unwrap_or_else(|_| "Madar".to_string())
+}
+
+#[tauri::command]
+fn titlebar_is_maximized(webview: Webview) -> bool {
+    webview.window().is_maximized().unwrap_or(false)
+}
+
+#[tauri::command]
+fn titlebar_minimize(webview: Webview) {
+    let _ = webview.window().minimize();
+}
+
+#[tauri::command]
+fn titlebar_close(webview: Webview) {
+    let _ = webview.window().close();
+}
+
+#[tauri::command]
+fn titlebar_toggle_maximize(webview: Webview) {
+    let win = webview.window();
+    if win.is_maximized().unwrap_or(false) {
+        let _ = win.unmaximize();
+    } else {
+        let _ = win.maximize();
+    }
+}
+
+#[tauri::command]
+fn titlebar_start_dragging(webview: Webview) {
+    let _ = webview.window().start_dragging();
+}
+
+#[tauri::command]
+fn titlebar_go_back(app: tauri::AppHandle, webview: Webview) {
+    let win_label = webview.window().label().to_string();
+    if let Some(content) = app.get_webview(&content_label(&win_label)) {
+        let _ = content.eval("window.history.back()");
+    }
+}
+
+#[tauri::command]
+fn titlebar_reload(app: tauri::AppHandle, webview: Webview) {
+    let win_label = webview.window().label().to_string();
+    if let Some(content) = app.get_webview(&content_label(&win_label)) {
+        let _ = content.reload();
+    }
+}
+
+#[tauri::command]
 fn enter_app(app: tauri::AppHandle) {
     let state = app.state::<SplashState>();
     state.splash_ready.store(true, Ordering::SeqCst);
 
     if !state.main_loaded.load(Ordering::SeqCst) {
-        if let Some(main_win) = app.get_webview_window("main") {
+        if let Some(main_content) = app.get_webview(&content_label("main")) {
             if let Ok(url) = APP_URL.parse::<Url>() {
-                let _ = main_win.navigate(url);
+                let _ = main_content.navigate(url);
             }
         }
     }
@@ -932,10 +1043,10 @@ const LINUX_NEW_WINDOW_JS: &str = r#"
 "#;
 
 #[cfg(target_os = "linux")]
-fn attach_linux_webview_handlers(win: &WebviewWindow, app: &tauri::AppHandle) {
+fn attach_linux_webview_handlers(wv_handle: &Webview, app: &tauri::AppHandle) {
     let app_for_policy = app.clone();
     let app_for_msg = app.clone();
-    let _ = win.with_webview(move |platform_webview| {
+    let _ = wv_handle.with_webview(move |platform_webview| {
         use webkit2gtk::gio::prelude::Cast;
         use webkit2gtk::{
             NavigationPolicyDecision, NavigationPolicyDecisionExt, PolicyDecisionExt,
@@ -961,7 +1072,7 @@ fn attach_linux_webview_handlers(win: &WebviewWindow, app: &tauri::AppHandle) {
                         if matches!(url.scheme(), "http" | "https") {
                             let app_clone = app_msg.clone();
                             let _ = app_msg.run_on_main_thread(move || {
-                                if let Err(err) = build_child_window(&app_clone, url, None) {
+                                if let Err(err) = build_child_window(&app_clone, url) {
                                     eprintln!("[Madar] Failed to open new window: {err}");
                                 }
                             });
@@ -998,7 +1109,7 @@ fn attach_linux_webview_handlers(win: &WebviewWindow, app: &tauri::AppHandle) {
             if matches!(url.scheme(), "http" | "https") {
                 let app_clone = app_for_policy.clone();
                 let _ = app_for_policy.run_on_main_thread(move || {
-                    if let Err(err) = build_child_window(&app_clone, url, None) {
+                    if let Err(err) = build_child_window(&app_clone, url) {
                         eprintln!("[Madar] Failed to open new window: {err}");
                     }
                 });
@@ -1018,7 +1129,7 @@ fn spawn_child_window(app: &tauri::AppHandle, url: Url) {
     {
         let app_main = app.clone();
         let _ = app.run_on_main_thread(move || {
-            if let Err(err) = build_child_window(&app_main, url, None) {
+            if let Err(err) = build_child_window(&app_main, url) {
                 eprintln!("[Madar] Failed to open child window: {err}");
             }
         });
@@ -1027,52 +1138,62 @@ fn spawn_child_window(app: &tauri::AppHandle, url: Url) {
     #[cfg(not(target_os = "linux"))]
     {
         std::thread::spawn(move || {
-            if let Err(err) = build_child_window(&app_clone, url, None) {
+            if let Err(err) = build_child_window(&app_clone, url) {
                 eprintln!("[Madar] Failed to open child window: {err}");
             }
         });
     }
 }
 
-fn build_child_window(
-    app: &tauri::AppHandle,
-    url: Url,
-    features: Option<NewWindowFeatures>,
-) -> tauri::Result<WebviewWindow> {
+fn build_child_window(app: &tauri::AppHandle, url: Url) -> tauri::Result<Window> {
     let seq = CHILD_WINDOW_SEQ.fetch_add(1, Ordering::SeqCst);
     let label = format!("madar-win-{seq}");
     let app_for_nav = app.clone();
     let app_for_new = app.clone();
     let app_for_dl = app.clone();
 
-    let is_popup = features.is_some();
-    let target_url = if is_popup {
-        "about:blank".parse::<Url>().unwrap_or(url)
-    } else {
-        url
-    };
+    let init_w = 1100.0;
+    let init_h = 760.0;
 
-    let mut builder = WebviewWindowBuilder::new(app, label, WebviewUrl::External(target_url))
+    let win = WindowBuilder::new(app, &label)
         .title("Madar")
-        .inner_size(1100.0, 760.0)
-        .min_inner_size(375.0, 600.0);
+        .decorations(false)
+        .resizable(true)
+        .shadow(true)
+        .inner_size(init_w, init_h)
+        .min_inner_size(375.0, 600.0)
+        .center()
+        .build()?;
 
-    if let Some(f) = features {
-        builder = builder.window_features(f);
-    } else {
-        builder = builder.center();
-    }
+    let titlebar_builder = WebviewBuilder::new(
+        titlebar_label(&label),
+        WebviewUrl::App("index.html?view=titlebar".into()),
+    );
+    let _titlebar = win.add_child(
+        titlebar_builder,
+        LogicalPosition::new(0.0, 0.0),
+        LogicalSize::new(init_w, TITLEBAR_HEIGHT),
+    )?;
+
+    let content_builder = WebviewBuilder::new(content_label(&label), WebviewUrl::External(url));
 
     #[cfg(target_os = "linux")]
-    let builder = builder.initialization_script(&format!(
+    let content_builder = content_builder.initialization_script(&format!(
         "{}\n{}",
         linux_print::build_init_script(),
         LINUX_NEW_WINDOW_JS
     ));
 
-    let win = builder
-        .on_document_title_changed(|window, title| {
-            let _ = window.set_title(&format_window_title(&title));
+    let content_builder = content_builder
+        .on_document_title_changed(|webview, title| {
+            let formatted = format_window_title(&title);
+            let parent = webview.window();
+            let _ = parent.set_title(&formatted);
+            push_title_to_titlebar(webview.app_handle(), parent.label(), &formatted);
+        })
+        .on_page_load(|webview, payload| {
+            let loading = matches!(payload.event(), PageLoadEvent::Started);
+            push_loading_to_titlebar(webview.app_handle(), webview.window().label(), loading);
         })
         .on_navigation(move |nav_url| {
             if is_internal_url(nav_url) {
@@ -1121,12 +1242,19 @@ fn build_child_window(
                 true
             }
             _ => true,
-        })
-        .build()?;
+        });
+
+    #[allow(unused_variables)]
+    let content_webview = win.add_child(
+        content_builder,
+        LogicalPosition::new(0.0, TITLEBAR_HEIGHT),
+        LogicalSize::new(init_w, (init_h - TITLEBAR_HEIGHT).max(100.0)),
+    )?;
 
     #[cfg(target_os = "linux")]
-    attach_linux_webview_handlers(&win, app);
+    attach_linux_webview_handlers(&content_webview, app);
 
+    layout_window_webviews(&win);
     let _ = win.show();
     let _ = win.set_focus();
 
@@ -1138,7 +1266,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Ok(url) = APP_URL.parse::<Url>() {
-                let _ = build_child_window(app, url, None);
+                let _ = build_child_window(app, url);
             }
         }))
         .manage(SplashState {
@@ -1149,6 +1277,12 @@ pub fn run() {
             restore_maximized: AtomicBool::new(false),
         })
         .on_window_event(|window, event| {
+            match event {
+                WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                    layout_window_webviews(window);
+                }
+                _ => {}
+            }
             if window.label() == "main" {
                 match event {
                     WindowEvent::Resized(_)
@@ -1162,7 +1296,19 @@ pub fn run() {
         })
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .invoke_handler(tauri::generate_handler![check_connection, enter_app, close_splash])
+        .invoke_handler(tauri::generate_handler![
+            check_connection,
+            enter_app,
+            close_splash,
+            titlebar_get_title,
+            titlebar_is_maximized,
+            titlebar_minimize,
+            titlebar_close,
+            titlebar_toggle_maximize,
+            titlebar_start_dragging,
+            titlebar_go_back,
+            titlebar_reload
+        ])
         .setup(|app| {
             let update_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -1192,59 +1338,84 @@ pub fn run() {
                     .store(st.maximized, Ordering::SeqCst);
             }
 
-            let mut main_builder =
-                WebviewWindowBuilder::new(app, "main", WebviewUrl::External(start_url))
-                    .title("Madar")
-                    .min_inner_size(375.0, 600.0)
-                    .visible(false);
+            let (init_w, init_h) = if let Some(ref st) = saved_state {
+                (st.width as f64, st.height as f64)
+            } else {
+                (1280.0, 820.0)
+            };
+
+            let mut main_builder = WindowBuilder::new(app, "main")
+                .title("Madar")
+                .decorations(false)
+                .resizable(true)
+                .shadow(true)
+                .inner_size(init_w, init_h)
+                .min_inner_size(375.0, 600.0)
+                .visible(false);
 
             if let Some(st) = saved_state {
-                main_builder = main_builder
-                    .inner_size(st.width as f64, st.height as f64);
                 if let (Some(x), Some(y)) = (st.x, st.y) {
                     main_builder = main_builder.position(x as f64, y as f64);
                 } else {
                     main_builder = main_builder.center();
                 }
             } else {
-                main_builder = main_builder.inner_size(1280.0, 820.0).center();
+                main_builder = main_builder.center();
             }
 
-            let builder = main_builder
-                .on_document_title_changed(|window, title| {
-                    let _ = window.set_title(&format_window_title(&title));
-                })
-                .on_page_load(move |_window, payload| {
-                    let state = app_handle_load.state::<SplashState>();
-                    match payload.event() {
-                        PageLoadEvent::Started => {
-                            state.load_seq.fetch_add(1, Ordering::SeqCst);
-                            state.main_loaded.store(false, Ordering::SeqCst);
+            let main_window = main_builder.build()?;
+
+            let titlebar_builder = WebviewBuilder::new(
+                titlebar_label("main"),
+                WebviewUrl::App("index.html?view=titlebar".into()),
+            );
+            let _main_titlebar = main_window.add_child(
+                titlebar_builder,
+                LogicalPosition::new(0.0, 0.0),
+                LogicalSize::new(init_w, TITLEBAR_HEIGHT),
+            )?;
+
+            let content_builder =
+                WebviewBuilder::new(content_label("main"), WebviewUrl::External(start_url))
+                    .on_document_title_changed(|webview, title| {
+                        let formatted = format_window_title(&title);
+                        let parent = webview.window();
+                        let _ = parent.set_title(&formatted);
+                        push_title_to_titlebar(webview.app_handle(), parent.label(), &formatted);
+                    })
+                    .on_page_load(move |webview, payload| {
+                        let state = app_handle_load.state::<SplashState>();
+                        let win_label = webview.window().label().to_string();
+                        match payload.event() {
+                            PageLoadEvent::Started => {
+                                push_loading_to_titlebar(webview.app_handle(), &win_label, true);
+                                state.load_seq.fetch_add(1, Ordering::SeqCst);
+                                state.main_loaded.store(false, Ordering::SeqCst);
+                            }
+                            PageLoadEvent::Finished => {
+                                push_loading_to_titlebar(webview.app_handle(), &win_label, false);
+                                let seq = state.load_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                                let app_for_settle = app_handle_load.clone();
+                                tauri::async_runtime::spawn_blocking(move || {
+                                    std::thread::sleep(Duration::from_millis(150));
+                                    let s = app_for_settle.state::<SplashState>();
+                                    if s.load_seq.load(Ordering::SeqCst) == seq {
+                                        s.main_loaded.store(true, Ordering::SeqCst);
+                                        try_handoff_to_main(&app_for_settle);
+                                    }
+                                });
+                            }
                         }
-                        PageLoadEvent::Finished => {
-                            let seq = state.load_seq.fetch_add(1, Ordering::SeqCst) + 1;
-                            let app_for_settle = app_handle_load.clone();
-                            tauri::async_runtime::spawn_blocking(move || {
-                                std::thread::sleep(Duration::from_millis(150));
-                                let s = app_for_settle.state::<SplashState>();
-                                if s.load_seq.load(Ordering::SeqCst) == seq {
-                                    s.main_loaded.store(true, Ordering::SeqCst);
-                                    try_handoff_to_main(&app_for_settle);
-                                }
-                            });
-                        }
-                    }
-                });
+                    });
 
             #[cfg(target_os = "linux")]
-            let builder = builder.initialization_script(&format!(
+            let content_builder = content_builder.initialization_script(&format!(
                 "{}\n{}",
                 linux_print::build_init_script(),
                 LINUX_NEW_WINDOW_JS
             ));
 
-            #[allow(unused_variables)]
-            let main_window = builder
+            let content_builder = content_builder
                 .on_navigation(move |url| {
                     if is_internal_url(url) {
                         true
@@ -1296,24 +1467,25 @@ pub fn run() {
                         }
                         _ => true,
                     }
-                })
-                .build()?;
+                });
+
+            #[allow(unused_variables)]
+            let main_content = main_window.add_child(
+                content_builder,
+                LogicalPosition::new(0.0, TITLEBAR_HEIGHT),
+                LogicalSize::new(init_w, (init_h - TITLEBAR_HEIGHT).max(100.0)),
+            )?;
+
+            layout_window_webviews(&main_window);
 
             #[cfg(target_os = "linux")]
             {
-                // Show minimize / maximize / close buttons even when the desktop
-                // environment's default layout only shows "close".
-                use gtk::prelude::GtkSettingsExt as _;
-                if let Some(gtk_settings) = gtk::Settings::default() {
-                    gtk_settings.set_gtk_decoration_layout(Some(":minimize,maximize,close"));
-                }
                 let _ = main_window.set_minimizable(true);
                 let _ = main_window.set_maximizable(true);
                 let _ = main_window.set_resizable(true);
-                let _ = main_window.set_resizable(true);
-                attach_linux_webview_handlers(&main_window, app.handle());
+                attach_linux_webview_handlers(&main_content, app.handle());
                 let app_handle_print = app.handle().clone();
-                let _ = main_window.with_webview(move |platform_webview| {
+                let _ = main_content.with_webview(move |platform_webview| {
                     use webkit2gtk::{UserContentManagerExt, WebViewExt};
                     let wv = platform_webview.inner();
 
