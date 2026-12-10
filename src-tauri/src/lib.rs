@@ -14,8 +14,25 @@ use url::Url;
 
 const APP_URL: &str = "https://erpplan.xyz/home";
 const ALLOWED_HOST: &str = "erpplan.xyz";
+const NEW_WINDOW_SENTINEL_HOST: &str = "madar-open-window.invalid";
 const TITLEBAR_HEIGHT: f64 = 40.0;
 static CHILD_WINDOW_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+fn extract_new_window_sentinel(url: &Url) -> Option<Url> {
+    if url.host_str() != Some(NEW_WINDOW_SENTINEL_HOST) {
+        return None;
+    }
+    let raw = url
+        .query_pairs()
+        .find(|(k, _)| k == "url")
+        .map(|(_, v)| v.into_owned())?;
+    let parsed = raw.parse::<Url>().ok()?;
+    if matches!(parsed.scheme(), "http" | "https") {
+        Some(parsed)
+    } else {
+        None
+    }
+}
 
 fn titlebar_label(window_label: &str) -> String {
     format!("{window_label}-titlebar")
@@ -987,8 +1004,7 @@ fn format_window_title(page_title: &str) -> String {
     }
 }
 
-#[cfg(target_os = "linux")]
-const LINUX_NEW_WINDOW_JS: &str = r#"
+const NEW_WINDOW_JS: &str = r#"
 (function () {
   if (window.__madarNewWinInstalled) return;
   window.__madarNewWinInstalled = true;
@@ -1005,16 +1021,25 @@ const LINUX_NEW_WINDOW_JS: &str = r#"
           h.postMessage(abs);
           return true;
         }
+        window.location.assign('https://madar-open-window.invalid/?url=' + encodeURIComponent(abs));
+        return true;
       }
     } catch (e) {}
     return false;
   }
 
+  function shouldOpenNewWindowTarget(target) {
+    if (!target) return false;
+    var t = target.trim().toLowerCase();
+    return t !== '' && t !== '_self' && t !== '_top' && t !== '_parent';
+  }
+
   document.addEventListener('click', function (e) {
+    if (e.defaultPrevented || e.button !== 0) return;
     var el = e.target && e.target.closest ? e.target.closest('a[href]') : null;
-    if (!el) return;
-    var target = (el.getAttribute('target') || '').toLowerCase();
-    if (target === '_blank' || e.ctrlKey || e.metaKey || e.shiftKey) {
+    if (!el || el.hasAttribute('download')) return;
+    var target = el.getAttribute('target') || '';
+    if (shouldOpenNewWindowTarget(target) || e.ctrlKey || e.metaKey || e.shiftKey) {
       if (openInNewMadarWindow(el.getAttribute('href'))) {
         e.preventDefault();
         e.stopPropagation();
@@ -1023,9 +1048,9 @@ const LINUX_NEW_WINDOW_JS: &str = r#"
   }, true);
 
   document.addEventListener('auxclick', function (e) {
-    if (e.button !== 1) return;
+    if (e.defaultPrevented || e.button !== 1) return;
     var el = e.target && e.target.closest ? e.target.closest('a[href]') : null;
-    if (!el) return;
+    if (!el || el.hasAttribute('download')) return;
     if (openInNewMadarWindow(el.getAttribute('href'))) {
       e.preventDefault();
       e.stopPropagation();
@@ -1181,8 +1206,11 @@ fn build_child_window(app: &tauri::AppHandle, url: Url) -> tauri::Result<Window>
     let content_builder = content_builder.initialization_script(&format!(
         "{}\n{}",
         linux_print::build_init_script(),
-        LINUX_NEW_WINDOW_JS
+        NEW_WINDOW_JS
     ));
+
+    #[cfg(not(target_os = "linux"))]
+    let content_builder = content_builder.initialization_script(NEW_WINDOW_JS);
 
     let content_builder = content_builder
         .on_document_title_changed(|webview, title| {
@@ -1196,6 +1224,10 @@ fn build_child_window(app: &tauri::AppHandle, url: Url) -> tauri::Result<Window>
             push_loading_to_titlebar(webview.app_handle(), webview.window().label(), loading);
         })
         .on_navigation(move |nav_url| {
+            if let Some(target_url) = extract_new_window_sentinel(nav_url) {
+                spawn_child_window(&app_for_nav, target_url);
+                return false;
+            }
             if is_internal_url(nav_url) {
                 true
             } else if matches!(nav_url.scheme(), "http" | "https") {
@@ -1266,7 +1298,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Ok(url) = APP_URL.parse::<Url>() {
-                let _ = build_child_window(app, url);
+                spawn_child_window(app, url);
             }
         }))
         .manage(SplashState {
@@ -1412,11 +1444,18 @@ pub fn run() {
             let content_builder = content_builder.initialization_script(&format!(
                 "{}\n{}",
                 linux_print::build_init_script(),
-                LINUX_NEW_WINDOW_JS
+                NEW_WINDOW_JS
             ));
+
+            #[cfg(not(target_os = "linux"))]
+            let content_builder = content_builder.initialization_script(NEW_WINDOW_JS);
 
             let content_builder = content_builder
                 .on_navigation(move |url| {
+                    if let Some(target_url) = extract_new_window_sentinel(url) {
+                        spawn_child_window(&app_handle, target_url);
+                        return false;
+                    }
                     if is_internal_url(url) {
                         true
                     } else if matches!(url.scheme(), "http" | "https") {

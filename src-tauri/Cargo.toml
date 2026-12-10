@@ -1,6 +1,6 @@
 [package]
 name = "erpplan"
-version = "1.0.9"
+version = "1.0.10"
 description = "Erp Plan Desktop Application"
 authors = ["Erp Plan"]
 edition = "2021"
